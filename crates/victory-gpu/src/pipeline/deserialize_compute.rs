@@ -11,6 +11,9 @@ use super::{PIPELINE_IIDS, shader};
 use crate::object::{self, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, Iid, This};
 
 const MAX_PAIR: u64 = 16 << 20;
+// Four individually valid pairs may otherwise allocate 64 MiB, then copy
+// most of it again into FSPX and DXBC before the pipeline is even parsed.
+const MAX_TOTAL: usize = 32 << 20;
 
 /// An Xbox ABI pointer and byte length (zero length means absent).
 #[repr(C)]
@@ -38,7 +41,7 @@ const _: () = assert!(std::mem::offset_of!(ComputeDesc, kind6) == 0x28);
 /// Copies only an explicitly bounded, readable input. On Windows the host's
 /// guarded reader uses safe-copy or ReadProcessMemory instead of directly
 /// dereferencing arbitrary title pointers (unlike `from_raw_parts`).
-fn copy_pair(pair: Pair) -> Result<Option<Vec<u8>>, &'static str> {
+fn copy_pair(pair: Pair, budget: &mut usize) -> Result<Option<Vec<u8>>, &'static str> {
     if pair.size == 0 {
         return Ok(None);
     }
@@ -46,6 +49,11 @@ fn copy_pair(pair: Pair) -> Result<Option<Vec<u8>>, &'static str> {
         return Err("null pointer or oversized pair");
     }
     let len = usize::try_from(pair.size).map_err(|_| "size overflow")?;
+    let total = (*budget).checked_add(len).ok_or("compute descriptor size overflow")?;
+    if total > MAX_TOTAL {
+        return Err("compute descriptor exceeds total memory budget");
+    }
+    *budget = total;
     let mut bytes = vec![0; len];
     #[cfg(windows)]
     if !crate::host::read_into(pair.data, &mut bytes) {
@@ -68,10 +76,11 @@ struct Parts {
 }
 
 fn parse(desc: &ComputeDesc) -> Result<Parts, &'static str> {
-    let state = copy_pair(desc.kind0)?.ok_or("missing FSPX state")?;
-    let opaque = copy_pair(desc.kind1)?;
-    let code = copy_pair(desc.kind6)?.ok_or("missing FSPX machine code")?;
-    let records = copy_pair(desc.kind7)?;
+    let mut budget = 0;
+    let state = copy_pair(desc.kind0, &mut budget)?.ok_or("missing FSPX state")?;
+    let opaque = copy_pair(desc.kind1, &mut budget)?;
+    let code = copy_pair(desc.kind6, &mut budget)?.ok_or("missing FSPX machine code")?;
+    let records = copy_pair(desc.kind7, &mut budget)?;
     if state.len() < 0x1c {
         return Err("compute state shorter than seven dwords");
     }
@@ -315,6 +324,26 @@ mod tests {
         bad.kind7 = pair(&mismatched_records);
         assert_eq!(create(device, &bad, &PIPELINE_IIDS[0], &mut out), E_INVALIDARG);
         assert!(out.is_null());
+    }
+
+    #[test]
+    fn descriptor_pair_budget_rejects_overflow_before_allocation() {
+        let bytes = [0x42u8; 4];
+        let pair = pair(&bytes);
+        let mut budget = MAX_TOTAL - bytes.len();
+        assert_eq!(copy_pair(pair, &mut budget).unwrap(), Some(bytes.to_vec()));
+        assert_eq!(budget, MAX_TOTAL);
+        assert_eq!(
+            copy_pair(pair, &mut budget).unwrap_err(),
+            "compute descriptor exceeds total memory budget"
+        );
+        assert_eq!(budget, MAX_TOTAL, "a rejected pair must not charge the budget");
+        let mut budget = usize::MAX;
+        assert_eq!(
+            copy_pair(pair, &mut budget).unwrap_err(),
+            "compute descriptor size overflow"
+        );
+        assert_eq!(budget, usize::MAX);
     }
 
     #[cfg(windows)]

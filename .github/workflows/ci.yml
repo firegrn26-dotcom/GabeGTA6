@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget]
 
 permissions:
   contents: read
@@ -46,6 +46,11 @@ jobs:
       - name: CP-02D offline compute deserializer regression (must run)
         run: >-
           cargo test --locked -p victory-gpu --lib deserialize_compute::tests::
+          -- --nocapture --test-threads=1
+      - name: CP-02D aggregate compute descriptor budget (must run)
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          descriptor_pair_budget_rejects_overflow_before_allocation
           -- --nocapture --test-threads=1
       - name: CP-02D graphics ABI fail-closed regression (must run)
         run: >-
