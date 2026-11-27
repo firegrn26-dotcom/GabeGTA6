@@ -8,7 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use super::{PIPELINE_IIDS, shader};
-use crate::object::{self, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, Iid, S_OK, This};
+use crate::object::{self, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, Iid, This};
 
 const MAX_PAIR: u64 = 16 << 20;
 
@@ -23,7 +23,7 @@ struct Pair {
 /// Slot 0x218: root object followed by FSPX subobjects 0, 1, 6 and 7.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct ComputeDesc {
+pub(crate) struct ComputeDesc {
     root: This,
     kind0: Pair,
     kind1: Pair,
@@ -213,7 +213,7 @@ pub(crate) extern "system" fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::slot;
+    use crate::object::{S_OK, slot};
     use victory_shader::{Container, FourCC, HwStage};
 
     fn pair(bytes: &[u8]) -> Pair {
