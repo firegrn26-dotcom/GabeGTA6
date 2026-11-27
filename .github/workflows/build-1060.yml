@@ -6,7 +6,7 @@ name: GabeGTA6 para Windows
 # - A cada tag v* (por exemplo v0.1.0): também vira um Release com o .zip.
 on:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback]
     tags: ['v*']
   workflow_dispatch:
 
@@ -31,6 +31,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Compilar
         run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Compilar teste GPU independente para Windows
+        run: cargo test --locked -p victory-shader --lib --no-run
       - name: Agility SDK
         shell: pwsh
         run: scripts\get-agility-sdk.ps1 -Build diag
@@ -40,6 +42,11 @@ jobs:
           $out = 'GabeGTA6'
           New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
           Copy-Item target\diag\victory.exe "$out\target\diag\"
+          $tests = @(Get-ChildItem target\debug\deps\victory_shader-*.exe)
+          if ($tests.Count -ne 1) {
+            throw "Expected one victory-shader test executable; found $($tests.Count)"
+          }
+          Copy-Item $tests[0].FullName "$out\target\diag\victory-mesh-tests.exe"
           Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
           Copy-Item -Recurse scripts, docs "$out\"
           Copy-Item README.md, LICENSE, victory.example.toml "$out\"
