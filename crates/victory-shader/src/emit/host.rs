@@ -832,6 +832,254 @@ pub struct Draw<'a> {
 
 #[cfg(test)]
 impl Host {
+    /// End-to-end Pascal mesh fallback: execute the translated compute
+    /// shader, synchronize its raw UAV records with a generated VS, draw
+    /// those triangles, then read back both the records and raster pixels.
+    /// No title executable or game assets are needed.
+    pub fn execute_mesh_compute_draw(
+        &self,
+        ms: &HostShader,
+        ps: &HostShader,
+        size: (u32, u32),
+    ) -> Result<(Vec<u32>, Vec<[f32; 4]>), String> {
+        let mesh = ms.mesh_compute.as_ref().ok_or("not a lowered mesh shader")?;
+        let (compute_root, compute_pso) = self.compute_pipeline(ms)?;
+        let (graphics_root, graphics_pso) = self.mesh_draw_pipeline(ms, ps)?;
+        let (w, h) = size;
+        if w == 0 || h == 0 {
+            return Err("empty mesh render target".into());
+        }
+        let record_count = mesh.group_dwords() as usize;
+        let record_bytes = (record_count * 4) as u64;
+        let pitch = (w as usize * 16).next_multiple_of(256);
+        let pixel_bytes = (pitch * h as usize) as u64;
+        let dev = &self.device;
+
+        // SAFETY: every descriptor and COM resource remains alive through the
+        // GPU fence. Buffer-to-texture state transitions are explicit.
+        unsafe {
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(err)?;
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &compute_pso)
+                .map_err(err)?;
+            let buffer = |size: u64, flags| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let target_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let make = |kind: D3D12_HEAP_TYPE,
+                        desc: &D3D12_RESOURCE_DESC,
+                        state: D3D12_RESOURCE_STATES,
+                        clear: Option<&D3D12_CLEAR_VALUE>|
+             -> Result<ID3D12Resource, String> {
+                let mut out = None;
+                dev.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    state,
+                    clear.map(|c| c as *const _),
+                    &mut out,
+                )
+                .map_err(err)?;
+                out.ok_or("no mesh test resource".into())
+            };
+            let records = make(
+                D3D12_HEAP_TYPE_DEFAULT,
+                &buffer(record_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+            )?;
+            let record_readback = make(
+                D3D12_HEAP_TYPE_READBACK,
+                &buffer(record_bytes, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+            )?;
+            let clear_color = [0.25, 0.5, 0.75, 1.0];
+            let target = make(
+                D3D12_HEAP_TYPE_DEFAULT,
+                &target_desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                Some(&D3D12_CLEAR_VALUE {
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    Anonymous: D3D12_CLEAR_VALUE_0 { Color: clear_color },
+                }),
+            )?;
+            let pixel_readback = make(
+                D3D12_HEAP_TYPE_READBACK,
+                &buffer(pixel_bytes, D3D12_RESOURCE_FLAG_NONE),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+            )?;
+            let rtv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            dev.CreateRenderTargetView(&target, None, rtv);
+            // These signatures permit directly indexed heaps even though
+            // the synthetic shader itself uses only root descriptors.
+            let view_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            let sampler_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            list.SetDescriptorHeaps(&[Some(view_heap), Some(sampler_heap)]);
+
+            // Root 0: compute user constants; root 1: mesh output u<SLOT_MESH_OUT>.
+            let zero = 0u32;
+            list.SetPipelineState(&compute_pso);
+            list.SetComputeRootSignature(&compute_root);
+            list.SetComputeRoot32BitConstants(0, 1, (&raw const zero).cast(), 0);
+            list.SetComputeRootUnorderedAccessView(1, records.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::transmute_copy(&records),
+                    }),
+                },
+            }]);
+            list.ResourceBarrier(&[transition(
+                &records,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+
+            // Root 0: VS constants; 1: PS constants; 2: generated mesh SRV.
+            list.SetPipelineState(&graphics_pso);
+            list.SetGraphicsRootSignature(&graphics_root);
+            list.SetGraphicsRoot32BitConstants(0, 1, (&raw const zero).cast(), 0);
+            list.SetGraphicsRoot32BitConstants(1, 1, (&raw const zero).cast(), 0);
+            list.SetGraphicsRootShaderResourceView(2, records.GetGPUVirtualAddress());
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.ClearRenderTargetView(rtv, &clear_color, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: w as f32,
+                Height: h as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                right: w as i32,
+                bottom: h as i32,
+                ..Default::default()
+            }]);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.DrawInstanced(mesh.max_primitives * 3, 1, 0, 0);
+
+            list.ResourceBarrier(&[
+                transition(
+                    &records,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                transition(
+                    &target,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+            ]);
+            list.CopyBufferRegion(&record_readback, 0, &records, 0, record_bytes);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&pixel_readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            Width: w,
+                            Height: h,
+                            Depth: 1,
+                            RowPitch: pitch as u32,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&target),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close().map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.Signal(&fence, 1).map_err(err)?;
+            let started = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = dev.GetDeviceRemovedReason() {
+                    return Err(format!("mesh test device removed: {}", err(e)));
+                }
+                if started.elapsed() > std::time::Duration::from_secs(30) {
+                    return Err("mesh test GPU fence timeout (30 s)".into());
+                }
+                std::thread::yield_now();
+            }
+            dev.GetDeviceRemovedReason().map_err(err)?;
+
+            let mut ptr = std::ptr::null_mut();
+            record_readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
+            let record_words = std::slice::from_raw_parts(ptr.cast::<u32>(), record_count).to_vec();
+            record_readback.Unmap(0, None);
+            ptr = std::ptr::null_mut();
+            pixel_readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
+            let mut pixels = Vec::with_capacity((w * h) as usize);
+            for y in 0..h as usize {
+                let row = std::slice::from_raw_parts(
+                    ptr.cast::<u8>().add(y * pitch).cast::<[f32; 4]>(),
+                    w as usize,
+                );
+                pixels.extend_from_slice(row);
+            }
+            pixel_readback.Unmap(0, None);
+            Ok((record_words, pixels))
+        }
+    }
+
     /// Draws one triangle into an RGBA32F target and returns its texels.
     pub fn draw(
         &self,
