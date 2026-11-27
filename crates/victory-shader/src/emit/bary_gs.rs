@@ -143,7 +143,7 @@ fn build(mut vertex: Vec<SigElement>, wanted: &[SigElement]) -> Result<Vec<u8>, 
             let output = shader.outputs[id].clone();
             for col in 0..output.cols {
                 let value = match source {
-                    Source::Weights => shader.m.f32(if u32::from(col) == corner { 1.0 } else { 0.0 }),
+                    Source::Weights => shader.m.f32(if u32::from(col) == corner { 1.0f32.to_bits() } else { 0 }),
                     Source::PrimitiveId => primitive.expect("primitive ID requested"),
                     Source::Vertex(at) => load(&mut shader, at, output.col + col, corner),
                     Source::Corner(at, vertex) => load(&mut shader, at, output.col + col, vertex),
