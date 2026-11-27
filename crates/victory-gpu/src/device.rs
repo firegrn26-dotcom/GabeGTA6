@@ -346,55 +346,6 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device method 0x1c8 (`SLOT`). The title calls this as `(this,
-/// description, iid, out)` (title+0x2477578). The graphics description
-/// is not yet decoded into real host graphics state and shaders. Its first
-/// calls log a bounded diagnostic snapshot. The compute counterpart
-/// at 0x218 is handled separately by `pipeline::deserialize_compute`.
-/// This graphics method must not invent a successful pipeline object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
-    _: This,
-    desc: *const u8,
-    _iid: *const Iid,
-    out: *mut This,
-) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
-    if !out.is_null() {
-        // SAFETY: the title's out pointer (a local of its own).
-        unsafe { *out = std::ptr::null() };
-    }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
-        );
-    }
-    E_NOTIMPL
-}
-
 /// The host device's state: the console's device is removed when the host's is
 /// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
@@ -445,7 +396,7 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = pipeline::deserialize_graphics::create as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
     f[67] = pipeline::deserialize_compute::create as *const (); // 0x218

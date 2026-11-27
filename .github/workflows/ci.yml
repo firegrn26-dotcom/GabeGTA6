@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings]
 
 permissions:
   contents: read
@@ -46,6 +46,17 @@ jobs:
       - name: CP-02D offline compute deserializer regression (must run)
         run: >-
           cargo test --locked -p victory-gpu --lib deserialize_compute::tests::
+          -- --nocapture --test-threads=1
+      - name: CP-02D graphics ABI fail-closed regression (must run)
+        run: >-
+          cargo test --locked -p victory-gpu --lib deserialize_graphics::tests::
+          -- --nocapture --test-threads=1
+      - name: CP-02D translated native pixel after mesh fallback on WARP
+        env:
+          VICTORY_D3D12_DEBUG: '1'
+        run: >-
+          cargo test --locked -p victory-shader --lib
+          mesh_compute_translated_pixel_executes_and_reads_back_on_warp
           -- --nocapture --test-threads=1
       - run: cargo test --workspace --locked
 

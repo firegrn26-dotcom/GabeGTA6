@@ -661,6 +661,7 @@ pub(crate) extern "system" fn create_compute_x(
 
 /// Rebuilds offline compute pipelines from the console's serialized data.
 pub(crate) mod deserialize_compute;
+pub(crate) mod deserialize_graphics;
 
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.

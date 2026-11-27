@@ -2015,6 +2015,55 @@ mod tests {
         emit(&c, &native, &p, &st, &io, &res)
     }
 
+    /// A native GFX10 pixel program, translated through the ordinary shader
+    /// IR/DXIL path rather than synthesized as the stand-in `stub_ps`.
+    /// Its MRT0 export is solid white regardless of varying inputs.
+    #[cfg(windows)]
+    fn translated_mesh_probe_pixel() -> Result<HostShader, ShaderError> {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 1,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: [
+                0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+                0xF800_180F,    // exp mrt0 v0, v0, v0, v0 done vm
+                0x0000_0000,
+                0xBF81_0000,    // s_endpgm
+            ]
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes)?;
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = io::raise(&p, &native)?;
+        emit(&c, &native, &p, &st, &io, &res)
+    }
+
     /// On a host without mesh shaders (`set_mesh_as_compute`) a mesh
     /// program becomes a compute program of the same lanes that writes its
     /// vertex and primitive records into `u<SLOT_MESH_OUT>`, says where
@@ -2119,6 +2168,33 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let host = super::host::Host::new(true).expect("Windows CI requires WARP D3D12");
         check_mesh_compute_draw_pixels(&host);
+    }
+
+    /// The Pascal fallback is linked to a *translated native* pixel shader,
+    /// then the GPU actually draws and the pixel is read back. This is the
+    /// first non-stub PS regression; it is still synthetic, not a title draw.
+    #[test]
+    #[cfg(windows)]
+    fn mesh_compute_translated_pixel_executes_and_reads_back_on_warp() {
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lower::TEST_MESH_AS_COMPUTE.set(Some(true));
+        let made = triangle_mesh_to(TRIANGLE, 2.0);
+        lower::TEST_MESH_AS_COMPUTE.set(None);
+        let ms = made.expect("synthetic mesh must translate to compute");
+        let ps = translated_mesh_probe_pixel().expect("native GFX10 pixel must translate");
+        assert_eq!(ps.stage, HwStage::Ps);
+        assert_ne!(ps.dxil, super::host::stub_ps().dxil);
+        let host = super::host::Host::new(true).expect("Windows CI requires WARP D3D12");
+        let (records, pixels) = host
+            .execute_mesh_compute_draw(&ms, &ps, (16, 16), true)
+            .expect("translated PS must link with generated VS and execute");
+        assert_eq!(&records[128..131], &[0, 1, 2]);
+        let inside = pixels[14 * 16 + 1];
+        let outside = pixels[16 + 14];
+        assert_eq!(inside, [1.0; 4], "native pixel export must shade drawn triangle");
+        assert_eq!(outside, [0.25, 0.5, 0.75, 1.0], "outside must remain clear");
     }
 
     /// Diagnose compute and root-UAV writes independently of rasterization.
