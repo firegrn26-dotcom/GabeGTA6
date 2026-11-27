@@ -2259,7 +2259,16 @@ void main() {
                     transition(&args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
                     transition(&counts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
                 ]);
+            }
 
+            // First isolate WARP's count=0 behavior from same-command-list
+            // producer/consumer ordering: a completed GPU fence guarantees
+            // both generated UAVs are visible to the subsequent ExecuteIndirect.
+            warp.submit_and_wait();
+
+            // SAFETY: the producer submission completed, the two UAVs are
+            // in INDIRECT_ARGUMENT state, and the worker owns its root args.
+            unsafe {
                 warp.list.SetComputeRootSignature(&warp.worker.root);
                 warp.list.SetPipelineState(&warp.worker.pso);
                 warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
