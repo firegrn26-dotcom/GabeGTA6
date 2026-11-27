@@ -235,6 +235,38 @@ impl Host {
         Some((waves.WaveLaneCountMax, rdna))
     }
 
+    /// Whether the selected adapter can make a native D3D12 mesh pipeline.
+    /// The offline translator uses this to choose the same compute fallback
+    /// as the runtime on GPUs such as the GTX 1080 Ti.
+    pub fn mesh_shaders(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: the feature query writes only its own output structure.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+    }
+
+    /// Whether the selected adapter supports native pixel barycentrics.
+    pub fn barycentrics(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: the feature query writes only its own output structure.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }
+        .is_ok()
+            && options.BarycentricsSupported.as_bool()
+    }
+
     /// Whether the adapter runs 32-lane waves. A pipeline that declares
     /// `WaveSize(32)` cannot be made on a host that runs 64-lane waves only
     /// (GCN cards such as Polaris).
@@ -535,7 +567,7 @@ impl Host {
         }
         // SAFETY: the description points at live data.
         let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
-        pso.map_err(err)
+        pso.map_err(|e| self.explained(e))
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh
