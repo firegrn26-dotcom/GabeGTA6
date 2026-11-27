@@ -2080,6 +2080,66 @@ mod tests {
         assert!(host.mesh_draw_pipeline(&native_mesh, &ps).is_err());
     }
 
+    /// Reaches the GPU instead of stopping at PSO creation. The synthetic
+    /// Pascal fallback writes triangle records to a UAV, a UAV + transition
+    /// barrier makes them available to the generated vertex shader, and the
+    /// graphics pass draws into a texture that is copied back to the CPU.
+    #[cfg(windows)]
+    fn check_mesh_compute_draw_pixels(host: &super::host::Host) {
+        lower::TEST_MESH_AS_COMPUTE.set(Some(true));
+        let made = triangle_mesh_to(TRIANGLE, 2.0);
+        lower::TEST_MESH_AS_COMPUTE.set(None);
+        let ms = made.expect("synthetic mesh must translate to compute");
+        let ps = super::host::stub_ps();
+        let (records, pixels) = host
+            .execute_mesh_compute_draw(&ms, &ps, (16, 16))
+            .expect("compute dispatch, UAV barrier, generated VS draw, and readback");
+
+        // Positions of vertices 0, 1 and 2, and triangle indices 0, 1, 2.
+        assert_eq!(records[0], (-1.0f32).to_bits());
+        assert_eq!(records[1], (-1.0f32).to_bits());
+        assert_eq!(records[4], 1.0f32.to_bits());
+        assert_eq!(records[9], 1.0f32.to_bits());
+        assert_eq!(&records[128..131], &[0, 1, 2]);
+
+        // A half-screen triangle: the stub PS writes transparent black
+        // inside; outside must retain the nonzero clear color.
+        let inside = pixels[14 * 16 + 1];
+        let outside = pixels[1 * 16 + 14];
+        eprintln!("mesh dispatch/draw/readback: inside {inside:?}; outside {outside:?}");
+        assert_eq!(inside, [0.0; 4], "the generated VS must rasterize the triangle");
+        assert_eq!(outside, [0.25, 0.5, 0.75, 1.0], "outside must stay clear");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn mesh_compute_generated_draw_executes_and_reads_back_on_warp() {
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let host = super::host::Host::new(true).expect("Windows CI requires WARP D3D12");
+        check_mesh_compute_draw_pixels(&host);
+    }
+
+    /// This test is packaged with the Windows build for physical Pascal
+    /// cards. It is opt-in so CI machines without a hardware GPU do not
+    /// incorrectly report a successful hardware execution.
+    #[test]
+    #[cfg(windows)]
+    fn mesh_compute_generated_draw_executes_and_reads_back_on_hardware() {
+        if std::env::var("VICTORY_MESH_HARDWARE_TEST").as_deref() != Ok("1") {
+            eprintln!("SKIPPED: set VICTORY_MESH_HARDWARE_TEST=1 on the target GPU");
+            return;
+        }
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let host = super::host::Host::new(false).expect("requested D3D12 hardware unavailable");
+        eprintln!("mesh execution adapter: {:?}", host.adapter_name());
+        assert!(!host.mesh_shaders(), "hardware probe must exercise the Pascal fallback");
+        check_mesh_compute_draw_pixels(&host);
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices
