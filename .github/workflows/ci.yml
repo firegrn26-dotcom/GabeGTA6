@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines]
 
 permissions:
   contents: read
@@ -43,6 +43,8 @@ jobs:
         env:
           VICTORY_D3D12_DEBUG: '1'
         run: cargo test --locked -p victory-shader --lib mesh_compute_ -- --nocapture --test-threads=1
+      - name: CP-02D offline compute deserializer regression (must run)
+        run: cargo test --locked -p victory-gpu --lib deserialize_compute::tests:: -- --nocapture --test-threads=1
       - run: cargo test --workspace --locked
 
   test-diagnostics:
