@@ -3466,8 +3466,9 @@ impl State {
     /// from `at` in `bounded`, clamped and readable as indirect arguments:
     /// for each, a shader of ours writes the compute dispatch and the draw
     /// (`crate::mesh_args`) from the record on the GPU.
-    /// shortcut: the groups of a record past what the buffer for their
-    /// records holds (`VICTORY_MESH_OUT_MB`) are not drawn.
+    /// Every possible group slice is executed on the GPU; the generated
+    /// indirect arguments zero slices beyond the record's actual count.
+    /// A GPU count buffer has already zeroed inactive records in the clamp.
     #[allow(clippy::too_many_arguments)]
     fn mesh_as_compute_indirect(
         &mut self,
@@ -3507,10 +3508,11 @@ impl State {
         list.note_op(|| self.op_text(format!("indirect mesh {max} as compute"), false));
         for i in 0..max {
             let record = records + at + u64::from(i) * u64::from(stride);
+            for (group_base, _) in crate::mesh_args::batches(capacity, 65_535) {
             // SAFETY: an open list; the clamp left `bounded` readable as
             // arguments, as it is again after this.
             unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, arguments, read)]) };
-            let args = crate::mesh_args::write(list, record, m.max_primitives, capacity);
+            let args = crate::mesh_args::write(list, record, m.max_primitives, capacity, group_base);
             // SAFETY: as above.
             unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, read, arguments)]) };
             // Our pipeline replaced the list's.
@@ -3533,7 +3535,7 @@ impl State {
                     l.SetComputeRootUnorderedAccessView(param, gpu);
                 }
                 if let Some((param, word)) = first_word {
-                    l.SetComputeRoot32BitConstant(param, 0, word);
+                    l.SetComputeRoot32BitConstant(param, group_base, word);
                 }
                 l.ExecuteIndirect(&dispatch, 1, args, crate::mesh_args::DISPATCH_AT, None::<&ID3D12Resource>, 0);
                 l.ResourceBarrier(&[crate::host::transition(
@@ -3564,6 +3566,7 @@ impl State {
             crate::mesh_args::done(list);
             if !drawn {
                 return i > 0;
+            }
             }
         }
         if self.topology_set {
@@ -4418,11 +4421,9 @@ impl State {
         if kind == MESH
             && let Some(m) = p.mesh_compute.as_deref()
         {
-            if counter.is_some() {
-                once!("an indirect mesh dispatch with a count buffer on a host without mesh shaders: dropped");
-                why("a count buffer, with mesh shaders run as compute programs");
-                return false;
-            }
+            // P030: the GPU clamp writes zero records for inactive slots
+            // when countBuffer < max; mesh_args then issues zero-sized
+            // dispatches and draws for them. No GPU->CPU count readback.
             let ran = self.mesh_as_compute_indirect(list, p, m, &bounded, at, stride, max);
             if !ran {
                 why("mesh shaders run as compute programs: not bound");

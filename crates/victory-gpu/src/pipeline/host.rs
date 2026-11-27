@@ -788,13 +788,33 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
+        let mut extra_gs = None;
+        let mut barycentric_gs = false;
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
+                Ok(gs) => extra_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
+            }
+        } else if g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && std::env::var_os("VICTORY_BARY_GS").is_none_or(|value| value != "0")
+            && let Some(ps) = stages.get(1).and_then(|(s, _)| s.translated())
+        {
+            // P032: on Pascal a pixel shader may request synthetic
+            // barycentrics absent from the title's ordinary vertex shader.
+            // A pass-through triangle GS emits weights and corner values.
+            let vs = &stages[0].0.translated()?.host.dxil;
+            match victory_shader::emit::barycentric_triangle_gs(vs, &ps.host.dxil) {
+                Ok(Some(gs)) => {
+                    extra_gs = Some(gs);
+                    barycentric_gs = true;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "barycentric geometry stage cannot link this pipeline");
+                    return refuse("barycentric emulation cannot link this triangle pipeline", shaders);
+                }
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -802,7 +822,7 @@ impl HostPipeline {
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: extra_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -833,7 +853,7 @@ impl HostPipeline {
         // library; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::library::name(
-                "graphics rectangles",
+                if barycentric_gs { "graphics barycentrics" } else { "graphics rectangles" },
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
@@ -857,13 +877,18 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && rect_gs.is_some() {
+        let mut made = make(&desc, &name(extra_gs.as_ref()));
+        if made.is_err() && barycentric_gs {
+            tracing::warn!(?shaders, "host rejected barycentric geometry stage; refusing instead of drawing undefined inputs");
+            host.log_messages();
+            return None;
+        }
+        if made.is_err() && extra_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
-            rect_gs = None;
+            extra_gs = None;
             made = make(&desc, &name(None));
         }
         let pso = match made {
@@ -895,7 +920,7 @@ impl HostPipeline {
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
-            rects: rect_gs.is_some(),
+            rects: g.topology.0 == RECTANGLES && extra_gs.is_some(),
             mesh_compute: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

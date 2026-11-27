@@ -208,6 +208,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         budget.InterlockedAdd(8, all_asked, was);
     }
     if (!active) {
+        // P030: the mesh-as-compute fallback must iterate the maximum
+        // record count on the CPU without reading a GPU-side countBuffer.
+        // Unlike native ExecuteIndirect, it will read every clamped slot.
+        // An inactive mesh slot therefore MUST be an explicit zero dispatch,
+        // not uninitialised scratch from a previous call. Zero all 3 dwords.
+        if (kind == 10u && id.x < records) {
+            dst_args.Store3(dst_at, uint3(0u, 0u, 0u));
+        }
         return;
     }
     bool over = fits[gi] == 0;
@@ -2085,6 +2093,90 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(validate_layout((0, 16, 1), 0, Some(6)), None);
         // Total byte size exceeding 32-bit ByteAddressBuffer indexing.
         assert_eq!(validate_layout((1, 20, u32::MAX), 0, None), None);
+    }
+
+    /// P030: unlike native ExecuteIndirect, the mesh-as-compute path
+    /// examines all `max` clamped slots even when countBuffer < max.
+    /// Test actual WARP shader execution: inactive mesh slots must be
+    /// zeroed on the GPU, never left as stale/uninitialised scratch.
+    #[test]
+    fn warp_mesh_count_buffer_zeroes_inactive_mesh_records() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const RECORDS: usize = 5;
+        const STRIDE: usize = 16;
+        let (src, src_ptr, _) = warp.shared_buffer((RECORDS * STRIDE) as u64);
+        let (counter, count_ptr, _) = warp.shared_buffer(64);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (readback, readback_ptr, _) = warp.shared_buffer((RECORDS * STRIDE) as u64);
+        let dst = warp.default_uav((RECORDS * STRIDE) as u64);
+        // Every source slot has a nonzero group count; only two are active.
+        unsafe {
+            for i in 0..RECORDS {
+                let at = src_ptr.add(i * STRIDE).cast::<u32>();
+                at.write_volatile((i as u32) + 4);
+                at.add(1).write_volatile(1);
+                at.add(2).write_volatile(1);
+                at.add(3).write_volatile(0xDEAD_0000 | i as u32);
+            }
+            count_ptr.cast::<u32>().write_volatile(2);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(readback_ptr, 0xCC, RECORDS * STRIDE);
+        }
+        assert!(record_clamp_as(
+            &warp.clamp, &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu,
+            (&src, 0), Some((&counter, 0)), (10, STRIDE as u32, RECORDS as u32), false,
+        ));
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback, 0, &dst, 0, (RECORDS * STRIDE) as u64);
+        }
+        warp.submit_and_wait();
+        // SAFETY: readback is CPU-mapped and all GPU writes finished.
+        let words = unsafe {
+            std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), RECORDS * 4)
+        };
+        assert_eq!(&words[0..3], &[4, 1, 1]);
+        assert_eq!(&words[4..7], &[5, 1, 1]);
+        for i in 2..RECORDS {
+            assert_eq!(&words[i * 4..i * 4 + 3], &[0, 0, 0], "inactive mesh slot {i}");
+        }
+    }
+
+    /// P031: execute the actual GPU shader that generates each slice's
+    /// Dispatch/Draw arguments; the remaining groups must not disappear
+    /// after the first output-buffer-sized slice.
+    #[test]
+    fn warp_mesh_argument_slices_cover_requested_groups() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let shader = compile_cs(&warp.device, crate::mesh_args::SOURCE)
+            .expect("mesh argument generator must compile on WARP");
+        let (_record, record_ptr, record_gpu) = warp.shared_buffer(64);
+        let (_args, args_ptr, args_gpu) = warp.shared_buffer(64);
+        // SAFETY: CPU-mapped buffers of at least 64 bytes.
+        unsafe { record_ptr.cast::<u32>().write_volatile(2000) };
+        for (base, expected) in [(0, 1024), (1024, 976), (2048, 0)] {
+            unsafe {
+                std::ptr::write_bytes(args_ptr, 0, 64);
+                warp.list.SetComputeRootSignature(&shader.root);
+                warp.list.SetPipelineState(&shader.pso);
+                let constants = [32u32, 1024, base];
+                warp.list.SetComputeRoot32BitConstants(0, 3, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRootShaderResourceView(1, record_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, args_gpu);
+                warp.list.Dispatch(1, 1, 1);
+            }
+            warp.submit_and_wait();
+            let values = unsafe { std::slice::from_raw_parts(args_ptr.cast::<u32>().cast_const(), 8) };
+            assert_eq!(&values[0..3], &[expected, 1, 1], "base={base}");
+            assert_eq!(&values[4..8], &[expected * 32 * 3, 1, 0, 0], "base={base}");
+        }
     }
 
     /// WARP D3D12 execution test proving:

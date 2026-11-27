@@ -1,10 +1,11 @@
 //! The arguments of an indirect mesh dispatch on a host without mesh shaders
 //! (`crate::pipeline::host::MeshAsCompute`): from the title's clamped mesh
-//! record (groups in x), a compute dispatch of as many groups as the buffer
-//! for their records holds, and a draw of three vertices for every triangle
-//! those groups may make. A shader of ours writes both into a small buffer
+//! record (groups in x), a compute dispatch of a *slice* of groups that fits
+//! the output buffer, and a draw of three vertices for every triangle in
+//! that slice. A shader of ours writes both into a small buffer
 //! of ours, which the two indirect executions then read; the CPU never sees
-//! the group count.
+//! the group count. Every possible slice is dispatched with GPU-generated
+//! zero counts when the title asked for fewer groups (P031).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -17,19 +18,22 @@ use crate::host::{HostList, host, transition};
 pub(crate) const DISPATCH_AT: u64 = 0;
 pub(crate) const DRAW_AT: u64 = 16;
 
-const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+pub(crate) const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), UAV(u0)"
 cbuffer Mesh : register(b0) {
     uint max_primitives;
     // Groups whose records fit the buffer for them.
     uint capacity;
+    // First console mesh group to execute in this slice.
+    uint base;
 };
 ByteAddressBuffer record : register(t0);
 RWByteAddressBuffer args : register(u0);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
-    uint groups = min(record.Load(0), capacity);
+    uint total = record.Load(0);
+    uint groups = total > base ? min(total - base, capacity) : 0u;
     args.Store3(0, uint3(groups, 1, 1));
     args.Store4(16, uint4(groups * max_primitives * 3u, 1, 0, 0));
 }
@@ -118,6 +122,7 @@ pub(crate) fn write(
     record: u64,
     max_primitives: u32,
     capacity: u32,
+    base: u32,
 ) -> Option<&'static ID3D12Resource> {
     let m = made()?;
     let l = &list.list;
@@ -127,7 +132,7 @@ pub(crate) fn write(
     unsafe {
         l.SetComputeRootSignature(&m.root);
         l.SetPipelineState(&m.pso);
-        l.SetComputeRoot32BitConstants(0, 2, [max_primitives, capacity].as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, 3, [max_primitives, capacity, base].as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, record);
         l.SetComputeRootUnorderedAccessView(2, m.args.GetGPUVirtualAddress());
         l.Dispatch(1, 1, 1);
@@ -138,6 +143,35 @@ pub(crate) fn write(
         )]);
     }
     Some(&m.args)
+}
+
+/// Slice the maximum *clamped* indirect mesh-group count without ever
+/// trusting an unbounded title-provided record. The GPU zeroes unused slices.
+pub(crate) fn batches(capacity: u32, max_groups: u32) -> impl Iterator<Item = (u32, u32)> {
+    let capacity = capacity.max(1);
+    (0..max_groups.div_ceil(capacity)).map(move |i| {
+        let start = i * capacity;
+        (start, (max_groups - start).min(capacity))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::batches;
+
+    #[test]
+    fn mesh_group_slices_cover_every_group_without_truncation() {
+        let runs: Vec<_> = batches(1024, 65_535).collect();
+        assert_eq!(runs.first(), Some(&(0, 1024)));
+        assert_eq!(runs.last(), Some(&(65_536 - 1024, 1023)));
+        assert_eq!(runs.iter().map(|(_, n)| *n as u64).sum::<u64>(), 65_535);
+        for pair in runs.windows(2) {
+            assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
+        }
+        assert_eq!(batches(1024, 0).count(), 0);
+        assert_eq!(batches(65_535, 65_535).collect::<Vec<_>>(), vec![(0, 65_535)]);
+        assert_eq!(batches(1, 3).collect::<Vec<_>>(), vec![(0, 1), (1, 1), (2, 1)]);
+    }
 }
 
 /// The argument buffer back to the common state, for the next [`write`].

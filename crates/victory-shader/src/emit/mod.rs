@@ -81,6 +81,7 @@
 //!   It binds nothing.
 
 mod bitcode;
+mod bary_gs;
 mod container;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
@@ -124,6 +125,7 @@ pub use lower::{
     set_thread_max_wave,
 };
 pub use mesh_vs::mesh_vs;
+pub use bary_gs::barycentric_triangle_gs;
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_OUT, SLOT_STRIDES,

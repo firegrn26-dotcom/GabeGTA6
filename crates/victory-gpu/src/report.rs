@@ -10,19 +10,16 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::core::{Interface, w};
 
-/// Lines describing the default adapter's D3D12 device, and what the
+/// Lines describing the runtime-selected adapter's D3D12 device, and what the
 /// translation needs of it.
 pub fn lines() -> Vec<String> {
     let mut out = Vec::new();
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain creation on the default adapter.
-    if let Err(e) = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) } {
-        out.push(format!("no D3D12 device: {e}"));
-        return out;
-    }
-    let Some(device) = device else {
-        out.push("no D3D12 device".into());
-        return out;
+    let device = match crate::host::create_selected_device() {
+        Ok(device) => device,
+        Err(e) => {
+            out.push(format!("no selected D3D12 device: {e}"));
+            return out;
+        }
     };
     // SAFETY: plain queries.
     unsafe {
@@ -38,7 +35,8 @@ pub fn lines() -> Vec<String> {
         {
             let name = String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned();
             out.push(format!(
-                "adapter: {name} (vendor {:#06x}, {} MB of video memory)",
+                "adapter: {name} (LUID {}, vendor {:#06x}, {} MB of video memory)",
+                luid(device.GetAdapterLuid()),
                 d.VendorId,
                 d.DedicatedVideoMemory >> 20
             ));
@@ -128,15 +126,20 @@ pub fn lines() -> Vec<String> {
     out
 }
 
-/// The default adapter's widest wave and whether it runs mesh shaders, for
+/// The runtime-selected adapter's widest wave and whether it runs mesh shaders, for
 /// translating ahead of a run (`victory shaders`, `translate --warm`) as the
 /// run will (the translation, and its cache key, depend on both).
 pub fn caps() -> Option<(u32, bool)> {
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain creation on the default adapter, then plain queries.
+    let device = crate::host::create_selected_device().ok()?;
+    // SAFETY: plain feature queries on the selected device.
     unsafe {
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
-        let device = device?;
+        device_caps(&device)
+    }
+}
+
+unsafe fn device_caps(device: &ID3D12Device) -> Option<(u32, bool)> {
+    // SAFETY: feature structures have the exact sizes D3D12 expects.
+    unsafe {
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
@@ -150,12 +153,33 @@ pub fn caps() -> Option<(u32, bool)> {
     }
 }
 
+fn luid(id: windows::Win32::Foundation::LUID) -> String {
+    format!("{:08x}:{:08x}", id.HighPart as u32, id.LowPart)
+}
+
+fn selected_name(device: &ID3D12Device) -> String {
+    // SAFETY: the selected device owns a live DXGI adapter LUID.
+    unsafe {
+        let id = device.GetAdapterLuid();
+        let name = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .ok()
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(id).ok())
+            .and_then(|adapter| adapter.GetDesc1().ok())
+            .map(|desc| String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned())
+            .unwrap_or_else(|| "unknown adapter".into());
+        format!("{name} (LUID {})", luid(id))
+    }
+}
+
 /// Sets the translator up as a run on this PC would ([`caps`]): its wave
 /// width unless `wave` names one, and mesh programs as compute programs
 /// where there are no mesh shaders (`VICTORY_MESH_AS_COMPUTE` overrides).
 /// What it found, for a line of the command's output.
 pub fn translate_as_host(wave: Option<u32>) -> String {
-    let caps = caps();
+    // Probe once: the offline fingerprint and runtime capabilities must be
+    // derived from the very same selection policy (including diagnostic WARP).
+    let selected = crate::host::create_selected_device();
+    let caps = selected.as_ref().ok().and_then(|device| unsafe { device_caps(device) });
     if wave.is_none()
         && let Some((lanes, _)) = caps
     {
@@ -165,21 +189,20 @@ pub fn translate_as_host(wave: Option<u32>) -> String {
         .map_or_else(|_| caps.is_some_and(|(_, mesh)| !mesh), |v| v == "1");
     victory_shader::emit::set_mesh_as_compute(mesh_as_compute);
     // As the run decides it (`host::emulate_barycentrics`).
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain creation on the default adapter.
-    let emulate = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }
-        .ok()
-        .and(device)
-        .is_some_and(|d| crate::host::emulate_barycentrics(&d));
+    let emulate = selected.as_ref().is_ok_and(crate::host::emulate_barycentrics);
     victory_shader::emit::set_emulate_barycentrics(emulate);
     match caps {
         Some((lanes, mesh)) => format!(
-            "translating as for this PC's GPU: waves of {}, mesh shaders {}{}{}",
+            "translating as for {}: waves of {}, mesh shaders {}{}{}",
+            selected_name(selected.as_ref().expect("capabilities came from selected device")),
             wave.unwrap_or(lanes),
             if mesh { "yes" } else { "no" },
             if mesh_as_compute { " (mesh programs as compute programs)" } else { "" },
             if emulate { ", barycentrics emulated" } else { "" }
         ),
-        None => "no D3D12 device: translating with the defaults".into(),
+        None => format!(
+            "no selected D3D12 device: {}; translating with the defaults",
+            selected.err().map_or_else(|| "feature query failed".into(), |e| e.to_string())
+        ),
     }
 }
