@@ -2050,6 +2050,36 @@ mod tests {
         }
     }
 
+    /// The offline Pascal probe must exercise BOTH PSOs: mesh→compute and
+    /// the generated VS that reads mesh records into a rasterized draw.
+    /// The former alone had passed 13/13 on a GTX 1080 Ti without testing
+    /// whether the driver would accept the graphics half.
+    #[test]
+    #[cfg(windows)]
+    fn mesh_compute_generated_draw_pipeline_links_on_warp() {
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lower::TEST_MESH_AS_COMPUTE.set(Some(true));
+        let made = triangle_mesh(TRIANGLE);
+        lower::TEST_MESH_AS_COMPUTE.set(None);
+        let ms = made.expect("synthetic triangle mesh must translate to compute");
+        assert!(ms.mesh_compute.is_some(), "the test must exercise the Pascal fallback");
+
+        let host = super::host::Host::new(true).expect("Windows CI requires WARP D3D12");
+        let ps = super::host::stub_ps();
+        let (_compute_root, _compute_pso) = host
+            .compute_pipeline(&ms)
+            .expect("mesh-as-compute PSO must create on WARP");
+        let (_draw_root, _draw_pso) = host
+            .mesh_draw_pipeline(&ms, &ps)
+            .expect("generated mesh-record VS + PS graphics PSO must link on WARP");
+
+        let native_mesh = triangle_mesh(TRIANGLE).expect("synthetic native mesh shader");
+        assert!(native_mesh.mesh_compute.is_none());
+        assert!(host.mesh_draw_pipeline(&native_mesh, &ps).is_err());
+    }
+
     /// A primitive export's corners are 9-bit indices: the edge flag above
     /// each (bits 9, 19, 29) is no part of it. Masking ten bits made a
     /// flagged corner index 512 or more, past any mesh program's vertices
