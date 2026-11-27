@@ -214,7 +214,7 @@ mod tests {
         let position = element("SV_Position", 3, 9, 0, 4, 4);
         let coord = element("TEXCOORD", 0, 9, 1, 4, 2);
         let bary = element("VICTORYBARY", 0, 9, 2, 3, 2);
-        assert!(build(vec![coord.clone()], &[bary.clone()]).is_err());
+        assert!(build(vec![coord.clone()], std::slice::from_ref(&bary)).is_err());
         assert!(build(vec![position.clone()], &[coord.clone(), bary.clone()]).is_err());
         let mut bad = coord;
         bad.comp = 5;
