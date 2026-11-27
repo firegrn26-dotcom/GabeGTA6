@@ -2197,6 +2197,31 @@ mod tests {
         assert_eq!(outside, [0.25, 0.5, 0.75, 1.0], "outside must remain clear");
     }
 
+    /// Additional indirect-command regression: identical *synthetic* native
+    /// PS, translated compute MS, generated VS, and readback, but both the
+    /// compute dispatch and raster draw use D3D12 ExecuteIndirect records.
+    /// It proves command signatures/argument buffers on WARP, not full
+    /// console DispatchMeshX ABI or title-graphics compatibility.
+    #[test]
+    #[cfg(windows)]
+    fn mesh_compute_translated_pixel_indirect_executes_and_reads_back_on_warp() {
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lower::TEST_MESH_AS_COMPUTE.set(Some(true));
+        let made = triangle_mesh_to(TRIANGLE, 2.0);
+        lower::TEST_MESH_AS_COMPUTE.set(None);
+        let ms = made.expect("synthetic mesh must translate to compute");
+        let ps = translated_mesh_probe_pixel().expect("native GFX10 pixel must translate");
+        let host = super::host::Host::new(true).expect("Windows CI requires WARP D3D12");
+        let (records, pixels) = host
+            .execute_mesh_compute_draw_indirect(&ms, &ps, (16, 16))
+            .expect("GPU ExecuteIndirect dispatch and draw with translated PS/readback");
+        assert_eq!(&records[128..131], &[0, 1, 2]);
+        assert_eq!(pixels[14 * 16 + 1], [1.0; 4], "indirect draw must shade triangle");
+        assert_eq!(pixels[16 + 14], [0.25, 0.5, 0.75, 1.0], "clear color outside");
+    }
+
     /// Diagnose compute and root-UAV writes independently of rasterization.
     /// When this passes but the full test fails, the issue is in the
     /// transition/generated-VS/draw path rather than the compute shader.

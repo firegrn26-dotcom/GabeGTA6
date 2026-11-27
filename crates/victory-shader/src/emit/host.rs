@@ -843,6 +843,30 @@ impl Host {
         size: (u32, u32),
         draw: bool,
     ) -> Result<(Vec<u32>, Vec<[f32; 4]>), String> {
+        self.execute_mesh_compute_draw_mode(ms, ps, size, draw, false)
+    }
+
+    /// The same translated shader/readback regression, but the dispatch
+    /// and raster draw take their parameters from GPU-visible D3D12 indirect
+    /// buffers. This validates host command signatures and their barriers,
+    /// not the console's `DispatchMeshX` pointer/flags ABI.
+    pub fn execute_mesh_compute_draw_indirect(
+        &self,
+        ms: &HostShader,
+        ps: &HostShader,
+        size: (u32, u32),
+    ) -> Result<(Vec<u32>, Vec<[f32; 4]>), String> {
+        self.execute_mesh_compute_draw_mode(ms, ps, size, true, true)
+    }
+
+    fn execute_mesh_compute_draw_mode(
+        &self,
+        ms: &HostShader,
+        ps: &HostShader,
+        size: (u32, u32),
+        draw: bool,
+        indirect: bool,
+    ) -> Result<(Vec<u32>, Vec<[f32; 4]>), String> {
         let mesh = ms.mesh_compute.as_ref().ok_or("not a lowered mesh shader")?;
         let (compute_root, compute_pso) = self.compute_pipeline(ms)?;
         let (graphics_root, graphics_pso) = self.mesh_draw_pipeline(ms, ps)?;
@@ -939,6 +963,49 @@ impl Host {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
             )?;
+            // D3D12 ExecuteIndirect consumes a GPU buffer, not a CPU
+            // pointer. Two command signatures, both without root arguments:
+            // Dispatch (3 x u32) and DrawInstanced (4 x u32). An UPLOAD
+            // resource stays in GENERIC_READ and alive until the fence.
+            let indirect_args = if indirect {
+                let buffer = make(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    &buffer(28, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                )?;
+                let data = [1u32, 1, 1, mesh.max_primitives * 3, 1, 0, 0];
+                let mut ptr = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut ptr)).map_err(err)?;
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u32>(), data.len());
+                buffer.Unmap(0, None);
+                let signature = |kind: D3D12_INDIRECT_ARGUMENT_TYPE, stride: u32|
+                 -> Result<ID3D12CommandSignature, String> {
+                    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
+                        Type: kind,
+                        ..Default::default()
+                    };
+                    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                        ByteStride: stride,
+                        NumArgumentDescs: 1,
+                        pArgumentDescs: &argument,
+                        ..Default::default()
+                    };
+                    let mut made = None;
+                    dev.CreateCommandSignature(
+                        &desc,
+                        None::<&ID3D12RootSignature>,
+                        &mut made,
+                    )
+                    .map_err(err)?;
+                    made.ok_or_else(|| "no indirect command signature".into())
+                };
+                let dispatch = signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?;
+                let draw = signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
+                Some((buffer, dispatch, draw))
+            } else {
+                None
+            };
             let rtv_heap: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -983,7 +1050,11 @@ impl Host {
             list.SetComputeRootSignature(&compute_root);
             list.SetComputeRoot32BitConstants(0, 1, (&raw const zero).cast(), 0);
             list.SetComputeRootUnorderedAccessView(1, records.GetGPUVirtualAddress());
-            list.Dispatch(1, 1, 1);
+            if let Some((args, dispatch, _)) = &indirect_args {
+                list.ExecuteIndirect(dispatch, 1, args, 0, None::<&ID3D12Resource>, 0);
+            } else {
+                list.Dispatch(1, 1, 1);
+            }
             eprintln!("mesh GPU probe: compute dispatch encoded");
             list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1022,7 +1093,11 @@ impl Host {
                     ..Default::default()
                 }]);
                 list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                list.DrawInstanced(mesh.max_primitives * 3, 1, 0, 0);
+                if let Some((args, _, draw)) = &indirect_args {
+                    list.ExecuteIndirect(draw, 1, args, 12, None::<&ID3D12Resource>, 0);
+                } else {
+                    list.DrawInstanced(mesh.max_primitives * 3, 1, 0, 0);
+                }
             }
 
             list.ResourceBarrier(&[transition(
