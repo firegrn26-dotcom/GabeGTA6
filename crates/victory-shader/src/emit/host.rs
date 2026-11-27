@@ -841,6 +841,7 @@ impl Host {
         ms: &HostShader,
         ps: &HostShader,
         size: (u32, u32),
+        draw: bool,
     ) -> Result<(Vec<u32>, Vec<[f32; 4]>), String> {
         let mesh = ms.mesh_compute.as_ref().ok_or("not a lowered mesh shader")?;
         let (compute_root, compute_pso) = self.compute_pipeline(ms)?;
@@ -982,46 +983,52 @@ impl Host {
                     }),
                 },
             }]);
+            if draw {
+                list.ResourceBarrier(&[transition(
+                    &records,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+
+                // Root 0: VS constants; 1: PS constants; 2: generated mesh SRV.
+                list.SetPipelineState(&graphics_pso);
+                list.SetGraphicsRootSignature(&graphics_root);
+                list.SetGraphicsRoot32BitConstants(0, 1, (&raw const zero).cast(), 0);
+                list.SetGraphicsRoot32BitConstants(1, 1, (&raw const zero).cast(), 0);
+                list.SetGraphicsRootShaderResourceView(2, records.GetGPUVirtualAddress());
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.ClearRenderTargetView(rtv, &clear_color, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    Width: w as f32,
+                    Height: h as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    right: w as i32,
+                    bottom: h as i32,
+                    ..Default::default()
+                }]);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.DrawInstanced(mesh.max_primitives * 3, 1, 0, 0);
+            }
+
             list.ResourceBarrier(&[transition(
                 &records,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                if draw {
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                } else {
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                },
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-
-            // Root 0: VS constants; 1: PS constants; 2: generated mesh SRV.
-            list.SetPipelineState(&graphics_pso);
-            list.SetGraphicsRootSignature(&graphics_root);
-            list.SetGraphicsRoot32BitConstants(0, 1, (&raw const zero).cast(), 0);
-            list.SetGraphicsRoot32BitConstants(1, 1, (&raw const zero).cast(), 0);
-            list.SetGraphicsRootShaderResourceView(2, records.GetGPUVirtualAddress());
-            list.OMSetRenderTargets(1, Some(&rtv), false, None);
-            list.ClearRenderTargetView(rtv, &clear_color, None);
-            list.RSSetViewports(&[D3D12_VIEWPORT {
-                Width: w as f32,
-                Height: h as f32,
-                MaxDepth: 1.0,
-                ..Default::default()
-            }]);
-            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
-                right: w as i32,
-                bottom: h as i32,
-                ..Default::default()
-            }]);
-            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            list.DrawInstanced(mesh.max_primitives * 3, 1, 0, 0);
-
-            list.ResourceBarrier(&[
-                transition(
-                    &records,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-                transition(
+            if draw {
+                list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
-                ),
-            ]);
+                )]);
+            }
             list.CopyBufferRegion(&record_readback, 0, &records, 0, record_bytes);
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&pixel_readback),
@@ -1044,7 +1051,9 @@ impl Host {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            if draw {
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
             list.Close().map_err(err)?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
@@ -1052,30 +1061,33 @@ impl Host {
             let started = std::time::Instant::now();
             while fence.GetCompletedValue() < 1 {
                 if let Err(e) = dev.GetDeviceRemovedReason() {
-                    return Err(format!("mesh test device removed: {}", err(e)));
+                    return Err(format!("mesh test device removed: {}", self.explained(e)));
                 }
                 if started.elapsed() > std::time::Duration::from_secs(30) {
                     return Err("mesh test GPU fence timeout (30 s)".into());
                 }
                 std::thread::yield_now();
             }
-            dev.GetDeviceRemovedReason().map_err(err)?;
+            dev.GetDeviceRemovedReason().map_err(|e| self.explained(e))?;
 
             let mut ptr = std::ptr::null_mut();
             record_readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
             let record_words = std::slice::from_raw_parts(ptr.cast::<u32>(), record_count).to_vec();
             record_readback.Unmap(0, None);
-            ptr = std::ptr::null_mut();
-            pixel_readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
-            let mut pixels = Vec::with_capacity((w * h) as usize);
-            for y in 0..h as usize {
-                let row = std::slice::from_raw_parts(
-                    ptr.cast::<u8>().add(y * pitch).cast::<[f32; 4]>(),
-                    w as usize,
-                );
-                pixels.extend_from_slice(row);
+            let mut pixels = Vec::new();
+            if draw {
+                ptr = std::ptr::null_mut();
+                pixel_readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
+                pixels.reserve((w * h) as usize);
+                for y in 0..h as usize {
+                    let row = std::slice::from_raw_parts(
+                        ptr.cast::<u8>().add(y * pitch).cast::<[f32; 4]>(),
+                        w as usize,
+                    );
+                    pixels.extend_from_slice(row);
+                }
+                pixel_readback.Unmap(0, None);
             }
-            pixel_readback.Unmap(0, None);
             Ok((record_words, pixels))
         }
     }
