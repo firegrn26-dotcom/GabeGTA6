@@ -845,8 +845,18 @@ macro_rules! once {
     }};
 }
 
+// D3D12's root signature has a maximum of 64 DWORDs. Each table costs one,
+// each root view two and constants one per value, so even a signature made
+// entirely of tables cannot contain a parameter at slot 64 or above.
+// Bound console state storage here, before trying to resize its Vec.
+const ROOT_DWORDS_MAX: usize = 64;
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
+    if slot >= ROOT_DWORDS_MAX {
+        once!(slot, "console root parameter exceeds the D3D12 64-DWORD limit; ignored");
+        return;
+    }
     if roots.len() <= slot {
         roots.resize(slot + 1, Root::None);
     }
@@ -1079,17 +1089,25 @@ impl State {
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
-        let roots = self.roots(compute);
         let s = slot as usize;
+        let start = offset as usize;
+        let Some(end) = start.checked_add(values.len()) else {
+            once!(slot, offset, count = values.len(), "console root constants offset overflow; ignored");
+            return;
+        };
+        if s >= ROOT_DWORDS_MAX || end > ROOT_DWORDS_MAX {
+            once!(slot, offset, count = values.len(), "console root constants exceed the D3D12 64-DWORD limit; ignored");
+            return;
+        }
+        let roots = self.roots(compute);
         if !matches!(roots.get(s), Some(Root::Constants(_))) {
             set(roots, slot, Root::Constants(Vec::new()));
         }
         if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
             if c.len() < end {
                 c.resize(end, 0);
             }
-            c[offset as usize..end].copy_from_slice(values);
+            c[start..end].copy_from_slice(values);
         }
     }
 
@@ -5024,7 +5042,38 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{Root, State, staging_budget_per_frame};
+
+    #[test]
+    fn console_root_arguments_reject_oversized_slots_and_constant_ranges() {
+        let mut state = State::default();
+        // Highest possible one-DWORD root parameter; no attempt to allocate
+        // 2^32 entries when the console supplies an invalid slot.
+        state.set_table(false, 63, 0x1234);
+        assert_eq!(state.graphics.len(), 64);
+        assert!(matches!(&state.graphics[63], Root::Table(0x1234)));
+        state.set_view(false, 64, 7);
+        state.set_table(false, u32::MAX, 8);
+        assert_eq!(state.graphics.len(), 64);
+        assert!(matches!(&state.graphics[63], Root::Table(0x1234)));
+
+        state.set_constants(true, 0, &[9], 63);
+        let Root::Constants(values) = &state.compute[0] else {
+            panic!("expected a bounded root constants array");
+        };
+        assert_eq!(values.len(), 64);
+        assert_eq!(values[63], 9);
+        // A rejected call must not partially mutate the existing value.
+        state.set_constants(true, 0, &[1, 2], 63);
+        state.set_constants(true, 0, &[1], u32::MAX);
+        state.set_constants(true, u32::MAX, &[1], 0);
+        let Root::Constants(values) = &state.compute[0] else {
+            panic!("root constants changed type after a rejected call");
+        };
+        assert_eq!(values.len(), 64);
+        assert_eq!(values[63], 9);
+        assert_eq!(state.compute.len(), 1);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
