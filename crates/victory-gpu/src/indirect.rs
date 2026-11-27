@@ -2218,15 +2218,16 @@ void main() {
 "#;
         let producer = compile_cs(&warp.device, SOURCE)
             .expect("GPU indirect argument/count producer must compile on WARP");
-        let args = warp.default_uav(64);
-        let counts = warp.default_uav(64);
         let (_, hits_ptr, hits_gpu) = warp.shared_buffer(64);
         let (args_copy, args_ptr, _) = warp.shared_buffer(64);
         let (count_copy, count_ptr, _) = warp.shared_buffer(64);
         let sig = warp.signature(2, 12);
-        let mut before = D3D12_RESOURCE_STATE_COMMON;
 
         for (active, expected_hits) in [(0u32, 0u32), (1, 2), (3, 6), (4, 6)] {
+            // Independent GPU resources per case ensure this test does not
+            // conflate the count/offset contract with re-use of UAV memory.
+            let args = warp.default_uav(64);
+            let counts = warp.default_uav(64);
             // The previous iteration finished before this CPU write.
             // SAFETY: a mapped test buffer of at least 64 bytes.
             unsafe { hits_ptr.cast::<u32>().write_volatile(0) };
@@ -2234,8 +2235,8 @@ void main() {
             // root signatures own exactly the parameters bound below.
             unsafe {
                 warp.list.ResourceBarrier(&[
-                    transition(&args, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    transition(&counts, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&counts, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 ]);
                 warp.list.SetComputeRootSignature(&producer.root);
                 warp.list.SetPipelineState(&producer.pso);
@@ -2292,9 +2293,8 @@ void main() {
                 )
             };
             assert_eq!(copied_count, active, "GPU producer count={active}");
-            assert_eq!(records, [2, 1, 1, 1, 1, 1, 3, 1, 1], "GPU-produced indirect records");
+            assert_eq!(records, [2, 1, 1, 1, 1, 1, 3, 1, 1], "GPU-produced indirect records count={active}");
             assert_eq!(hits, expected_hits, "ExecuteIndirect count={active} max=3");
-            before = D3D12_RESOURCE_STATE_COPY_SOURCE;
         }
     }
 
