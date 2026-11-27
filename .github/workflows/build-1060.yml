@@ -6,7 +6,7 @@ name: GabeGTA6 para Windows
 # - A cada tag v* (por exemplo v0.1.0): também vira um Release com o .zip.
 on:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso]
     tags: ['v*']
   workflow_dispatch:
 
