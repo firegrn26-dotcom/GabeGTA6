@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh]
 
 permissions:
   contents: read
@@ -50,6 +50,11 @@ jobs:
       - name: CP-02D graphics ABI fail-closed regression (must run)
         run: >-
           cargo test --locked -p victory-gpu --lib deserialize_graphics::tests::
+          -- --nocapture --test-threads=1
+      - name: CP-02D indirect mesh command list routing (must run)
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          dispatch_mesh_x_routes_indirect_and_counts_unrunnable_address
           -- --nocapture --test-threads=1
       - name: CP-02D translated native pixel after mesh fallback on WARP
         env:

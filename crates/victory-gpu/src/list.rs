@@ -1796,26 +1796,48 @@ mod state {
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
-        if y * z != 1 {
+        if y.checked_mul(z) != Some(1) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// shortcut: dispatches whose group count is in GPU memory (indirect)
-    /// are dropped; make them ExecuteIndirect when the title uses them.
+    /// The indirect address points to one 12-byte dispatch record in the
+    /// title's GPU buffer. Its host shadow is clamped by `execute_indirect`
+    /// before the host reads it; never dereference the address on the CPU.
+    ///
+    /// This single-record route does not yet decode nonzero flags/payload or
+    /// multi-record count semantics. Do not treat it as full console ABI
+    /// compatibility: unmatched pipelines/buffers must still be counted as
+    /// dropped rather than silently reported as executed.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
-        _flags: u64,
+        flags: u64,
         indirect: u64,
-        _payload: u64,
+        payload: u64,
     ) {
         super::count_draw();
-        if indirect != 0 {
+        if flags != 0 || payload != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            ONCE.call_once(|| tracing::warn!(flags, payload, "DispatchMeshX flags/payload not decoded"));
+        }
+        if indirect != 0 {
+            const MESH: u32 = 10;
+            const STRIDE: u32 = 12;
+            // The console pointer is an address within tracked title memory,
+            // not a host-side pointer. The existing mesh-as-compute indirect
+            // path also covers Pascal GPUs lacking native mesh shaders.
+            let mut ran = false;
+            with_state(this, |list, s| {
+                ran = s.execute_indirect(list, (MESH, STRIDE, 1), indirect, None);
+            });
+            if !ran {
+                super::INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("indirect mesh dispatch could not execute"));
+            }
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
@@ -2449,5 +2471,32 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// The console's List6 slot 98 must keep direct dispatches direct,
+    /// and must account for a rejected indirect address instead of silently
+    /// dropping it. No title shaders or GPU-backed buffer are required here.
+    #[test]
+    #[cfg(windows)]
+    fn dispatch_mesh_x_routes_indirect_and_counts_unrunnable_address() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut list = null;
+        assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[7], &mut list), S_OK);
+
+        take_indirect();
+        // With no bound pipeline this direct call is dropped by the render
+        // state, but must not be counted as an indirect execution failure.
+        state::dispatch_mesh_x(list, 1, 0, 0, 0);
+        assert_eq!(take_indirect(), 0);
+        // Invalid addresses are rejected in the shadow/pipeline path; they
+        // must never be dereferenced as CPU pointers or falsely succeed.
+        state::dispatch_mesh_x(list, 1, 0, u64::MAX, 0);
+        assert_eq!(take_indirect(), 1);
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }
