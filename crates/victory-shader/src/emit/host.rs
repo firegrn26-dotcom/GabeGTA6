@@ -846,6 +846,7 @@ impl Host {
         let mesh = ms.mesh_compute.as_ref().ok_or("not a lowered mesh shader")?;
         let (compute_root, compute_pso) = self.compute_pipeline(ms)?;
         let (graphics_root, graphics_pso) = self.mesh_draw_pipeline(ms, ps)?;
+        eprintln!("mesh GPU probe: compute and graphics PSOs ready, draw={draw}");
         let (w, h) = size;
         if w == 0 || h == 0 {
             return Err("empty mesh render target".into());
@@ -966,6 +967,7 @@ impl Host {
                 })
                 .map_err(err)?;
             list.SetDescriptorHeaps(&[Some(view_heap), Some(sampler_heap)]);
+            eprintln!("mesh GPU probe: resources, heaps and command list ready");
 
             // Root 0: compute user constants; root 1: mesh output u<SLOT_MESH_OUT>.
             let zero = 0u32;
@@ -974,6 +976,7 @@ impl Host {
             list.SetComputeRoot32BitConstants(0, 1, (&raw const zero).cast(), 0);
             list.SetComputeRootUnorderedAccessView(1, records.GetGPUVirtualAddress());
             list.Dispatch(1, 1, 1);
+            eprintln!("mesh GPU probe: compute dispatch encoded");
             list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1030,6 +1033,7 @@ impl Host {
                 )]);
             }
             list.CopyBufferRegion(&record_readback, 0, &records, 0, record_bytes);
+            eprintln!("mesh GPU probe: barriers and readback copy encoded");
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&pixel_readback),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -1054,10 +1058,16 @@ impl Host {
             if draw {
                 list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             }
-            list.Close().map_err(err)?;
+            list.Close()
+                .map_err(|e| format!("mesh command list close: {}", self.explained(e)))?;
+            eprintln!("mesh GPU probe: command list closed");
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
-            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
-            queue.Signal(&fence, 1).map_err(err)?;
+            eprintln!("mesh GPU probe: submitted to queue");
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .map_err(|e| format!("mesh fence creation: {}", self.explained(e)))?;
+            queue.Signal(&fence, 1)
+                .map_err(|e| format!("mesh fence signal: {}", self.explained(e)))?;
+            eprintln!("mesh GPU probe: fence signaled, waiting");
             let started = std::time::Instant::now();
             while fence.GetCompletedValue() < 1 {
                 if let Err(e) = dev.GetDeviceRemovedReason() {
@@ -1068,7 +1078,9 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
-            dev.GetDeviceRemovedReason().map_err(|e| self.explained(e))?;
+            dev.GetDeviceRemovedReason()
+                .map_err(|e| format!("mesh post-fence device check: {}", self.explained(e)))?;
+            eprintln!("mesh GPU probe: fence complete, device healthy");
 
             let mut ptr = std::ptr::null_mut();
             record_readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
