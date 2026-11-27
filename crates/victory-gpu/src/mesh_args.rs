@@ -155,6 +155,21 @@ pub(crate) fn batches(capacity: u32, max_groups: u32) -> impl Iterator<Item = (u
     })
 }
 
+/// The argument buffer back to the common state, for the next [`write`].
+pub(crate) fn done(list: &HostList) {
+    let Some(m) = made() else {
+        return;
+    };
+    // SAFETY: an open list; the buffer lives as long as the process.
+    unsafe {
+        list.list.ResourceBarrier(&[transition(
+            &m.args,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_COMMON,
+        )]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::batches;
@@ -171,20 +186,5 @@ mod tests {
         assert_eq!(batches(1024, 0).count(), 0);
         assert_eq!(batches(65_535, 65_535).collect::<Vec<_>>(), vec![(0, 65_535)]);
         assert_eq!(batches(1, 3).collect::<Vec<_>>(), vec![(0, 1), (1, 1), (2, 1)]);
-    }
-}
-
-/// The argument buffer back to the common state, for the next [`write`].
-pub(crate) fn done(list: &HostList) {
-    let Some(m) = made() else {
-        return;
-    };
-    // SAFETY: an open list; the buffer lives as long as the process.
-    unsafe {
-        list.list.ResourceBarrier(&[transition(
-            &m.args,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-            D3D12_RESOURCE_STATE_COMMON,
-        )]);
     }
 }
