@@ -35,9 +35,9 @@ const _: () = assert!(size_of::<Pair>() == 0x10);
 const _: () = assert!(size_of::<ComputeDesc>() == 0x48);
 const _: () = assert!(std::mem::offset_of!(ComputeDesc, kind6) == 0x28);
 
-/// Copies only an explicitly bounded, readable input. In the Windows title
-/// runtime `ReadProcessMemory` checks mappings instead of dereferencing an
-/// arbitrary game-supplied pointer (unlike a raw `from_raw_parts` copy).
+/// Copies only an explicitly bounded, readable input. On Windows the host's
+/// guarded reader uses safe-copy or ReadProcessMemory instead of directly
+/// dereferencing arbitrary title pointers (unlike `from_raw_parts`).
 fn copy_pair(pair: Pair) -> Result<Option<Vec<u8>>, &'static str> {
     if pair.size == 0 {
         return Ok(None);
@@ -309,6 +309,11 @@ mod tests {
         let mut bad = desc;
         bad.kind7.data = std::ptr::null();
         assert_eq!(create(device, &bad, &PIPELINE_IIDS[0], &mut out), E_INVALIDARG);
+        let mut mismatched_records = input.records.clone();
+        mismatched_records[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let mut bad = desc;
+        bad.kind7 = pair(&mismatched_records);
+        assert_eq!(create(device, &bad, &PIPELINE_IIDS[0], &mut out), E_INVALIDARG);
         assert!(out.is_null());
     }
 
@@ -320,6 +325,12 @@ mod tests {
         desc.kind6.data = std::ptr::dangling();
         let mut pipeline = crate::device::device();
         assert_eq!(create(crate::device::device(), &desc, &PIPELINE_IIDS[0], &mut pipeline), E_INVALIDARG);
+        assert!(pipeline.is_null());
+        let mut pipeline = crate::device::device();
+        assert_eq!(
+            create(crate::device::device(), std::ptr::dangling(), &PIPELINE_IIDS[0], &mut pipeline),
+            E_INVALIDARG
+        );
         assert!(pipeline.is_null());
     }
 }
