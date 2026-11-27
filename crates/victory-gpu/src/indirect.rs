@@ -2187,6 +2187,108 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         }
     }
 
+    /// A producer compute shader writes *both* the dispatch records and
+    /// ExecuteIndirect's count word into device-local UAVs. After a UAV
+    /// ordering barrier and transition to INDIRECT_ARGUMENT, the GPU reads
+    /// those records without any CPU upload of their contents. This tests
+    /// count=0/1/N, count>max, nonzero offsets, and GPU->CPU readback.
+    /// It is the host D3D12 contract, not the console DispatchMeshX ABI.
+    #[test]
+    fn warp_gpu_produced_indirect_arguments_count_zero_one_and_many() {
+        let Some(mut warp) = WarpHarness::new() else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "CP-02D WARP indirect count regression must not silently skip in CI"
+            );
+            return;
+        };
+        const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=1,b0), UAV(u0), UAV(u1)"
+cbuffer C : register(b0) { uint active; }
+RWByteAddressBuffer args : register(u0);
+RWByteAddressBuffer counts : register(u1);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    args.Store(16, 2); args.Store(20, 1); args.Store(24, 1);
+    args.Store(28, 1); args.Store(32, 1); args.Store(36, 1);
+    args.Store(40, 3); args.Store(44, 1); args.Store(48, 1);
+    counts.Store(16, active);
+}
+"#;
+        let producer = compile_cs(&warp.device, SOURCE)
+            .expect("GPU indirect argument/count producer must compile on WARP");
+        let args = warp.default_uav(64);
+        let counts = warp.default_uav(64);
+        let (_, hits_ptr, hits_gpu) = warp.shared_buffer(64);
+        let (args_copy, args_ptr, _) = warp.shared_buffer(64);
+        let (count_copy, count_ptr, _) = warp.shared_buffer(64);
+        let sig = warp.signature(2, 12);
+        let mut before = D3D12_RESOURCE_STATE_COMMON;
+
+        for (active, expected_hits) in [(0u32, 0u32), (1, 2), (3, 6), (4, 6)] {
+            // The previous iteration finished before this CPU write.
+            // SAFETY: a mapped test buffer of at least 64 bytes.
+            unsafe { hits_ptr.cast::<u32>().write_volatile(0) };
+            // SAFETY: live resources, an open list, and the producer/worker
+            // root signatures own exactly the parameters bound below.
+            unsafe {
+                warp.list.ResourceBarrier(&[
+                    transition(&args, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&counts, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+                warp.list.SetComputeRootSignature(&producer.root);
+                warp.list.SetPipelineState(&producer.pso);
+                warp.list.SetComputeRoot32BitConstants(0, 1, (&raw const active).cast(), 0);
+                warp.list.SetComputeRootUnorderedAccessView(1, args.GetGPUVirtualAddress());
+                warp.list.SetComputeRootUnorderedAccessView(2, counts.GetGPUVirtualAddress());
+                warp.list.Dispatch(1, 1, 1);
+
+                // Explicit UAV ordering before the argument-state transition.
+                let ordered = [&args, &counts].map(|buffer| D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::transmute_copy(buffer),
+                        }),
+                    },
+                });
+                warp.list.ResourceBarrier(&ordered);
+                warp.list.ResourceBarrier(&[
+                    transition(&args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                    transition(&counts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                ]);
+
+                warp.list.SetComputeRootSignature(&warp.worker.root);
+                warp.list.SetPipelineState(&warp.worker.pso);
+                warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                warp.list.ExecuteIndirect(&sig, 3, &args, 16, Some(&counts), 16);
+
+                warp.list.ResourceBarrier(&[
+                    transition(&args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&counts, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                warp.list.CopyBufferRegion(&args_copy, 0, &args, 16, 36);
+                warp.list.CopyBufferRegion(&count_copy, 0, &counts, 16, 4);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the fence completed before reading the mapped buffers.
+            let (hits, copied_count, records) = unsafe {
+                let records = std::slice::from_raw_parts(args_ptr.cast::<u32>(), 9);
+                (
+                    hits_ptr.cast::<u32>().read_volatile(),
+                    count_ptr.cast::<u32>().read_volatile(),
+                    records.to_vec(),
+                )
+            };
+            assert_eq!(copied_count, active, "GPU producer count={active}");
+            assert_eq!(records, [2, 1, 1, 1, 1, 1, 3, 1, 1], "GPU-produced indirect records");
+            assert_eq!(hits, expected_hits, "ExecuteIndirect count={active} max=3");
+            before = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        }
+    }
+
     /// WARP D3D12 execution test proving:
     /// (a) `countBuffer` with a small count (`3`) and `4,093` garbage tail slots
     ///     (`max = 4096`) does NOT blow `BUDGET` or zero valid dispatches in
