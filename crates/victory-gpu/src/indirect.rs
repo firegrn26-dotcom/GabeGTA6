@@ -2102,6 +2102,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     #[test]
     fn warp_mesh_count_buffer_zeroes_inactive_mesh_records() {
         let Some(mut warp) = WarpHarness::new() else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "P030 CI must execute a real D3D12 WARP clamp test, not silently skip it"
+            );
             return;
         };
         const RECORDS: usize = 5;
@@ -2153,6 +2157,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     #[test]
     fn warp_mesh_argument_slices_cover_requested_groups() {
         let Some(mut warp) = WarpHarness::new() else {
+            assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "P031 CI must execute a real D3D12 WARP argument test, not silently skip it"
+            );
             return;
         };
         let shader = compile_cs(&warp.device, crate::mesh_args::SOURCE)

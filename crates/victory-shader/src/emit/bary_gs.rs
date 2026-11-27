@@ -202,10 +202,14 @@ mod tests {
         }
         assert!(output.iter().any(|e| e.kind == 3));
         #[cfg(windows)]
-        if let Ok(mut v) = super::super::validator::Validator::load(
+        match super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref(),
         ) {
-            v.validate(&mut gs.clone()).unwrap();
+            Ok(mut v) => v.validate(&mut gs.clone()).unwrap(),
+            Err(error) => assert!(
+                std::env::var_os("GITHUB_ACTIONS").is_none(),
+                "P032 Windows CI requires a DXIL validator: {error}"
+            ),
         }
     }
 
