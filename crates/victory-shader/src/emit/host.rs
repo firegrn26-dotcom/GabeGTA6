@@ -474,6 +474,27 @@ impl Host {
         Ok((root, pso))
     }
 
+    /// Offline check of the *draw half* of a mesh-as-compute pipeline.
+    /// A successful compute PSO alone does not prove that the vertex shader
+    /// consuming its triangle records can be linked into a graphics PSO.
+    /// This creates the real generated mesh-record reader and a graphics PSO,
+    /// but deliberately does not claim to execute a draw or validate pixels.
+    pub fn mesh_draw_pipeline(
+        &self,
+        ms: &HostShader,
+        ps: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let mesh = ms.mesh_compute.as_ref().ok_or("mesh shader is not lowered to compute")?;
+        let vs_dxil = super::mesh_vs(mesh, Some(&ps.dxil)).map_err(|e| e.to_string())?;
+        let mut vs = stub_vs(ps)?;
+        vs.dxil = vs_dxil;
+        // The generated VS reads the compute stage's records as a root SRV.
+        // Keep it in the root signature even though the original console MS
+        // only declared the corresponding UAV in its compute half.
+        vs.root_srvs.push(super::SLOT_MESH_OUT);
+        self.pipeline(&vs, ps)
+    }
+
     /// A graphics pipeline with the given root signature; vertex inputs
     /// packed in register order.
     pub fn pipeline_with(
