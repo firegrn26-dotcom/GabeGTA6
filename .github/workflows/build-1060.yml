@@ -2,11 +2,11 @@ name: GabeGTA6 para Windows
 
 # Compila o victory.exe (perfil diag, o que o play-1060.ps1 usa) com o Agility SDK
 # e os scripts, num .zip pronto para baixar. Sem nenhum arquivo do jogo.
-# - A cada push no main: o .zip fica em Actions > a execução > Artifacts.
+# - A cada push no main ou a-publier: o .zip fica em Actions > a execução > Artifacts.
 # - A cada tag v* (por exemplo v0.1.0): também vira um Release com o .zip.
 on:
   push:
-    branches: [main]
+    branches: [main, a-publier]
     tags: ['v*']
   workflow_dispatch:
 
