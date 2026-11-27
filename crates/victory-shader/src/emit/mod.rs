@@ -2092,7 +2092,7 @@ mod tests {
         let ms = made.expect("synthetic mesh must translate to compute");
         let ps = super::host::stub_ps();
         let (records, pixels) = host
-            .execute_mesh_compute_draw(&ms, &ps, (16, 16))
+            .execute_mesh_compute_draw(&ms, &ps, (16, 16), true)
             .expect("compute dispatch, UAV barrier, generated VS draw, and readback");
 
         // Positions of vertices 0, 1 and 2, and triangle indices 0, 1, 2.
@@ -2105,7 +2105,7 @@ mod tests {
         // A half-screen triangle: the stub PS writes transparent black
         // inside; outside must retain the nonzero clear color.
         let inside = pixels[14 * 16 + 1];
-        let outside = pixels[1 * 16 + 14];
+        let outside = pixels[16 + 14];
         eprintln!("mesh dispatch/draw/readback: inside {inside:?}; outside {outside:?}");
         assert_eq!(inside, [0.0; 4], "the generated VS must rasterize the triangle");
         assert_eq!(outside, [0.25, 0.5, 0.75, 1.0], "outside must stay clear");
@@ -2119,6 +2119,31 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let host = super::host::Host::new(true).expect("Windows CI requires WARP D3D12");
         check_mesh_compute_draw_pixels(&host);
+    }
+
+    /// Diagnose compute and root-UAV writes independently of rasterization.
+    /// When this passes but the full test fails, the issue is in the
+    /// transition/generated-VS/draw path rather than the compute shader.
+    #[test]
+    #[cfg(windows)]
+    fn mesh_compute_records_written_on_warp() {
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        lower::TEST_MESH_AS_COMPUTE.set(Some(true));
+        let made = triangle_mesh_to(TRIANGLE, 2.0);
+        lower::TEST_MESH_AS_COMPUTE.set(None);
+        let ms = made.expect("synthetic mesh must lower");
+        let host = super::host::Host::new(true).expect("Windows CI needs WARP");
+        let (records, pixels) = host
+            .execute_mesh_compute_draw(&ms, &super::host::stub_ps(), (16, 16), false)
+            .expect("compute dispatch and raw UAV readback");
+        eprintln!("mesh compute records [0..12]: {:?}", &records[..12]);
+        assert_eq!(records[0], (-1.0f32).to_bits());
+        assert_eq!(records[4], 1.0f32.to_bits());
+        assert_eq!(records[9], 1.0f32.to_bits());
+        assert_eq!(&records[128..131], &[0, 1, 2]);
+        assert!(pixels.is_empty(), "compute-only probe must not draw");
     }
 
     /// This test is packaged with the Windows build for physical Pascal
