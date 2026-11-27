@@ -262,6 +262,18 @@ pub fn run(
         if let Some(name) = host.adapter_name() {
             println!("pipeline adapter: {name}");
         }
+        // Match the runtime's translator settings on the selected adapter.
+        // In particular, a GTX 10-series GPU needs mesh shaders lowered to
+        // compute before D3D12 pipeline creation, not native mesh pipelines.
+        let mesh_as_compute = std::env::var("VICTORY_MESH_AS_COMPUTE")
+            .map_or_else(|_| !host.mesh_shaders(), |v| v == "1");
+        let barycentrics_emulated = std::env::var("VICTORY_EMULATE_BARYCENTRICS")
+            .map_or_else(|_| !host.barycentrics(), |v| v == "1");
+        emit::set_mesh_as_compute(mesh_as_compute);
+        emit::set_emulate_barycentrics(barycentrics_emulated);
+        println!(
+            "pipeline fallbacks: mesh-as-compute {mesh_as_compute}, barycentrics emulated {barycentrics_emulated}"
+        );
         host.translation_caps()
     } else {
         None
@@ -719,6 +731,25 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     let _ = lock(out).write_all(line.as_bytes());
 }
 
+/// Which host PSO to create for a translated stage. Mesh-as-compute keeps
+/// the console stage marked as Ms even though its emitted DXIL is compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelineKind {
+    Graphics,
+    Compute,
+    Mesh,
+}
+
+fn pipeline_kind(stage: HwStage, mesh_compute: bool) -> PipelineKind {
+    if stage == HwStage::Cs || mesh_compute {
+        PipelineKind::Compute
+    } else if stage == HwStage::Ms {
+        PipelineKind::Mesh
+    } else {
+        PipelineKind::Graphics
+    }
+}
+
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
@@ -749,11 +780,15 @@ fn check(
         );
     }
     if let Some((h, stub_ps)) = &checks.host {
-        let made = match shader.stage {
-            HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
-            HwStage::Cs => h.compute_pipeline(&shader).map(drop),
-            HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+        let made = match pipeline_kind(shader.stage, shader.mesh_compute.is_some()) {
+            PipelineKind::Compute => h.compute_pipeline(&shader).map(drop),
+            PipelineKind::Mesh => h.mesh_pipeline(&shader, stub_ps).map(drop),
+            PipelineKind::Graphics if shader.stage == HwStage::Vs => {
+                h.pipeline(&shader, stub_ps).map(drop)
+            }
+            PipelineKind::Graphics => {
+                host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop))
+            }
         };
         match made {
             Ok(()) => {
@@ -987,6 +1022,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// A GTX 1080 Ti emits compute DXIL for console Ms programs. Routing
+    /// those bytes to CreateMeshPipelineState would falsely fail every one.
+    #[test]
+    fn mesh_compute_uses_compute_pso() {
+        use super::{PipelineKind, pipeline_kind};
+        use victory_shader::HwStage;
+
+        assert_eq!(pipeline_kind(HwStage::Ms, true), PipelineKind::Compute);
+        assert_eq!(pipeline_kind(HwStage::Ms, false), PipelineKind::Mesh);
+        assert_eq!(pipeline_kind(HwStage::Cs, false), PipelineKind::Compute);
+        assert_eq!(pipeline_kind(HwStage::Ps, false), PipelineKind::Graphics);
+        assert_eq!(pipeline_kind(HwStage::Vs, false), PipelineKind::Graphics);
+    }
+
     /// No `--jobs` is every logical core on the three paths, `--warm`
     /// included, and never fewer than one worker.
     #[test]
