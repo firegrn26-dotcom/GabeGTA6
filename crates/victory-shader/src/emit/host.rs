@@ -914,7 +914,7 @@ impl Host {
             let records = make(
                 D3D12_HEAP_TYPE_DEFAULT,
                 &buffer(record_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
                 None,
             )?;
             let record_readback = make(
@@ -966,11 +966,19 @@ impl Host {
                     ..Default::default()
                 })
                 .map_err(err)?;
-            list.SetDescriptorHeaps(&[Some(view_heap), Some(sampler_heap)]);
+            // The command list retains heap references until completion.
+            // Passing ownership into a temporary array drops the heaps
+            // immediately after SetDescriptorHeaps and removes the device.
+            list.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(sampler_heap.clone())]);
             eprintln!("mesh GPU probe: resources, heaps and command list ready");
 
             // Root 0: compute user constants; root 1: mesh output u<SLOT_MESH_OUT>.
             let zero = 0u32;
+            list.ResourceBarrier(&[transition(
+                &records,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
             list.SetPipelineState(&compute_pso);
             list.SetComputeRootSignature(&compute_root);
             list.SetComputeRoot32BitConstants(0, 1, (&raw const zero).cast(), 0);
@@ -990,7 +998,8 @@ impl Host {
                 list.ResourceBarrier(&[transition(
                     &records,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 )]);
 
                 // Root 0: VS constants; 1: PS constants; 2: generated mesh SRV.
@@ -1020,6 +1029,7 @@ impl Host {
                 &records,
                 if draw {
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                 } else {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                 },
