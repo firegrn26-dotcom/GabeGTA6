@@ -1,5 +1,11 @@
 # CP-02I I4.1 — opt-in full-coverage title-window sharing
 
+**Hardware outcome:** the 2026-11-28 A/B run confirmed 15 aliases and
+60 MiB of cumulative avoided allocations, but **both modes reached the
+2-GiB-free system-RAM watchdog**. See
+[`cp02i-i41-gtx1080ti-ab-results.md`](cp02i-i41-gtx1080ti-ab-results.md)
+for actual measurements, confounding starting RAM, and I4.2 direction.
+
 Date: 2026-11-28. Experimental branch:
 `diag-cp02i-i41-covering-window-reuse`.
 
