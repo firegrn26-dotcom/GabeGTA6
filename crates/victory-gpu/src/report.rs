@@ -100,6 +100,17 @@ pub fn lines() -> Vec<String> {
             "mesh shaders: {}",
             if mesh { "yes" } else { "no (mesh programs run as compute programs and a draw)" }
         ));
+        // This is the only supported path for CPU-mapped buffers in local
+        // video memory. Ordinary DEFAULT heaps cannot be CPU-mapped, while
+        // UPLOAD heaps generally consume non-local/system memory on a dGPU.
+        // Probe before the title starts; never infer support from the amount
+        // of free VRAM or attempt GPU_UPLOAD allocation unconditionally.
+        let mut o16 = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        let gpu_upload = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32)
+            .ok()
+            .map(|_| o16.GPUUploadHeapSupported.as_bool());
+        out.push(gpu_upload_heap_line(gpu_upload).to_owned());
         // A root signature with directly indexed heaps, as every translated shader has.
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -124,6 +135,26 @@ pub fn lines() -> Vec<String> {
         let _ = device.cast::<ID3D12Device>();
     }
     out
+}
+
+fn gpu_upload_heap_line(supported: Option<bool>) -> &'static str {
+    match supported {
+        Some(true) => "CPU-mapped local VRAM (GPU_UPLOAD heap): yes",
+        Some(false) => "CPU-mapped local VRAM (GPU_UPLOAD heap): no",
+        None => "CPU-mapped local VRAM (GPU_UPLOAD heap): unavailable (feature query failed)",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gpu_upload_heap_line;
+
+    #[test]
+    fn cpu_mapped_vram_report_fails_closed() {
+        assert!(gpu_upload_heap_line(Some(true)).ends_with("yes"));
+        assert!(gpu_upload_heap_line(Some(false)).ends_with("no"));
+        assert!(gpu_upload_heap_line(None).contains("feature query failed"));
+    }
 }
 
 /// The runtime-selected adapter's widest wave and whether it runs mesh shaders, for
