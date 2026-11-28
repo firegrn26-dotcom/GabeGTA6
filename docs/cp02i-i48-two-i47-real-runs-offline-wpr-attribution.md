@@ -200,3 +200,30 @@ to inspect. Do **not** run the game again while it remains available.
 Run the I4.8 offline script against **this new path**. Retain the ETL
 even after producing `I48-shareable-heap-report.zip`, since a later
 symbol-enabled or WPA analysis may be necessary.
+
+### I4.8.1 actual Xperf command compatibility correction
+
+The owner verified the ETL exists and measures **2.03 GiB**, and the
+PowerShell 5.1 self-test passed. The Windows Performance Toolkit is
+already installed, `xperf.exe` was found at the normal Windows Kits
+location. On the first *real* I4.8 offline export, Xperf rejected the
+script's `-image` option before reading/analyzing the ETL:
+
+```text
+xperf: error: heap: argument -image unexpected.
+... -images ... Similar to -stacks and -frames, but aggregation is by image
+```
+
+**Cause:** the old Microsoft Xperf heap-actions web reference spells
+this argument `-image`, but the installed toolkit explicitly requires
+`-images` (plural). This is a tool interface mismatch, **not bad ETL**.
+The I4.8.1 script now uses a central grouping-argument function that
+returns `-images` and `-stacks`, with a no-ETL/no-WPR/no-game regression
+assertion in `-SelfTest`. The old partial output directory should be
+preserved or ignored; do not overwrite it. The script creates a fresh
+timestamped directory when rerun.
+
+Real ETL-to-text extraction still needs to pass on the owner's PC;
+CI's PowerShell self-test cannot validate 2-GiB Windows heap trace
+processing. If another Xperf compatibility issue is reported, prefer
+its installed `-a heap` usage output over legacy online syntax.

@@ -27,6 +27,15 @@ function Find-I48Xperf {
     return $null
 }
 
+function Get-I48HeapGroupingSwitch {
+    param([ValidateSet('Images', 'Stacks')][string]$View)
+    # The installed Windows Performance Toolkit accepts -images (plural).
+    # Microsoft's older web reference documents -image (singular), which
+    # fails with `heap: argument -image unexpected` on the owner's Xperf.
+    if ($View -eq 'Images') { return '-images' }
+    return '-stacks'
+}
+
 if ($SelfTest) {
     if ($TracePath -or $ReportDir -or $Symbols -or $Top -ne 30) {
         throw 'I4.8 SelfTest cannot be combined with report arguments.'
@@ -37,6 +46,10 @@ if ($SelfTest) {
     if ($errors.Count -ne 0) { throw "I4.8 parser errors: $($errors | Out-String)" }
     if ((Find-I48Xperf) -and -not (Test-Path -LiteralPath (Find-I48Xperf) -PathType Leaf)) {
         throw 'I4.8 Xperf resolver returned a missing file.'
+    }
+    if ((Get-I48HeapGroupingSwitch -View Images) -ne '-images' -or
+        (Get-I48HeapGroupingSwitch -View Stacks) -ne '-stacks') {
+        throw 'I4.8 Xperf heap grouping argument regression.'
     }
     Write-Host 'CP-02I I4.8 PS5.1 self-test PASS (no ETL parsed, game, UAC, WPR or IFEO changes)'
     return
@@ -91,14 +104,14 @@ try {
     # https://learn.microsoft.com/en-us/previous-versions/windows/desktop/xperf/sample-heap-actions
     $argsImage = @('-i', $trace, '-o', $imageReport)
     if ($Symbols) { $argsImage += '-symbols' }
-    $argsImage += @('-a', 'heap', '-image', '-top', [string]$Top)
+    $argsImage += @('-a', 'heap', (Get-I48HeapGroupingSwitch -View Images), '-top', [string]$Top)
     Write-Host 'Xperf phase 1/2: heap outstanding bytes by image...'
     & $xperf @argsImage
     if ($LASTEXITCODE -ne 0) { throw "Xperf heap image report failed (exit $LASTEXITCODE)." }
 
     $argsStacks = @('-i', $trace, '-o', $stackReport)
     if ($Symbols) { $argsStacks += '-symbols' }
-    $argsStacks += @('-a', 'heap', '-stacks', '-top', [string]$Top)
+    $argsStacks += @('-a', 'heap', (Get-I48HeapGroupingSwitch -View Stacks), '-top', [string]$Top)
     Write-Host 'Xperf phase 2/2: heap outstanding bytes by allocation stack...'
     & $xperf @argsStacks
     if ($LASTEXITCODE -ne 0) { throw "Xperf heap stack report failed (exit $LASTEXITCODE)." }
