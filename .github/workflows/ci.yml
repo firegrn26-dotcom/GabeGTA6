@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory]
 
 permissions:
   contents: read

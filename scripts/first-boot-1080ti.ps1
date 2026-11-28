@@ -5,6 +5,8 @@
 # The optional -Performance switch enables the upstream's faster CPU paths
 # (thin command lists, renderer ports 1/2, joined submissions). The default
 # remains Safe. Both modes preserve the free-RAM watchdog and timeout.
+# CP-02H -WindowGrid1M is a separate opt-in 1-MiB window experiment with
+# expensive memory-map/category tracing, for one bounded hardware test only.
 # Example:
 #   .\scripts\first-boot-1080ti.ps1 -GameExe 'D:\MyGame\game_scarlett_master.exe' -Run -ScanExe
 param(
@@ -13,6 +15,7 @@ param(
     [switch]$ScanExe,
     [switch]$SelfTest,
     [switch]$Performance,
+    [switch]$WindowGrid1M,
     [ValidateRange(30, 900)][int]$MaxSeconds = 180,
     [string]$LogDir = ''
 )
@@ -25,6 +28,7 @@ $agility = Join-Path $bundle 'target\diag\D3D12\D3D12Core.dll'
 function New-Cp02eLaunchOptions {
     param(
         [bool]$FastMode,
+        [bool]$Grid1M = $false,
         [string]$TargetExe,
         [int]$Seconds,
         [string]$DiagnosticsDir
@@ -51,6 +55,15 @@ function New-Cp02eLaunchOptions {
         }
     }
     if (-not $FastMode) { $options.Safe = $true }
+    if ($Grid1M) {
+        # Smaller windows only for asks with known lengths. Unsized GPU root
+        # views retain their existing 4-MiB span, avoiding read truncation.
+        $options.More.VICTORY_WINDOW_KB = '1024'
+        # Separate committed/resident categories. The VirtualQuery walk is
+        # deliberately expensive and is opt-in for this diagnostic run.
+        $options.More.VICTORY_MEMORY_CATEGORIES = '1'
+        $options.More.VICTORY_MEMORY_MAP = '1'
+    }
     return $options
 }
 
@@ -65,6 +78,7 @@ if ($SelfTest) {
     }
     $safeOptions = New-Cp02eLaunchOptions -FastMode $false -TargetExe 'X:\fixture.exe' -Seconds 180 -DiagnosticsDir 'X:\logs'
     $fastOptions = New-Cp02eLaunchOptions -FastMode $true -TargetExe 'X:\fixture.exe' -Seconds 360 -DiagnosticsDir 'X:\logs'
+    $gridOptions = New-Cp02eLaunchOptions -FastMode $true -Grid1M $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
     }
@@ -74,6 +88,16 @@ if ($SelfTest) {
             $options.More.VICTORY_XMEM_TRACE -ne '1') {
             throw 'Performance selection must not relax the RAM guard or graphics-safety preset.'
         }
+    }
+    if ($safeOptions.More.ContainsKey('VICTORY_WINDOW_KB') -or
+        $fastOptions.More.ContainsKey('VICTORY_WINDOW_KB') -or
+        $gridOptions.ContainsKey('Safe') -or
+        $gridOptions.MinFreeGB -ne 2 -or
+        $gridOptions.More.VICTORY_WINDOW_KB -ne '1024' -or
+        $gridOptions.More.VICTORY_MEMORY_MAP -ne '1' -or
+        $gridOptions.More.VICTORY_MEMORY_CATEGORIES -ne '1' -or
+        $gridOptions.More.VICTORY_XMEM_TRACE -ne '1') {
+        throw 'CP-02H window-grid diagnostics must be explicit and preserve the RAM guard.'
     }
     Write-Host 'CP-02E PS5.1 self-test PASS (game execution not attempted)'
     return
@@ -163,15 +187,22 @@ if (-not $Run) {
     return
 }
 
+if ($WindowGrid1M -and -not $Performance) {
+    throw '-WindowGrid1M requires the explicit -Performance switch.'
+}
+
 Write-Warning 'Experimental first boot: title PSO, root resources and GPU indirect behavior remain incomplete.'
 Write-Warning 'An unknown or untrusted game executable is NOT made safe by this diagnostic tool.'
 if ($Performance) {
     Write-Warning 'OPT-IN performance experiment: renderer CPU shortcuts may change title behavior; stop on artifacts, TDR or new errors.'
 }
-$mode = if ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
+if ($WindowGrid1M) {
+    Write-Warning 'CP-02H 1-MiB windows plus costly memory categories/map: experimental; default GPU root-view windows remain 4 MiB.'
+}
+$mode = if ($WindowGrid1M) { 'Performance + CP-02H 1-MiB sized windows' } elseif ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
-$launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -TargetExe $GameExe `
+$launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
 Write-Host "CP-02E finished. Keep the files in $LogDir for our analysis; do not upload game assets."
