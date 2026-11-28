@@ -5126,6 +5126,7 @@ mod tests {
     #[ignore = "run explicitly on Windows WARP with the 1-MiB window grid"]
     fn concurrent_mirror_same_slot_rebinds_after_fence_on_warp() {
         use crate::shadow::{find, remove_test_window};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::core::Interface;
 
@@ -5255,28 +5256,52 @@ void main() { result.Store(0, value); }
         // descriptor creation, and kept-resource replacement) repeatedly.
         // Source records stay at separate, immutable addresses throughout.
         let gate = std::sync::Barrier::new(3);
+        // Never panic between two barriers: that would strand the other
+        // recording thread and make CI wait until its job timeout. Record
+        // failures, finish the rendezvous, then assert after both join.
+        let bad_returns = AtomicUsize::new(0);
+        let bad_owners = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             let left = scope.spawn(|| {
                 for _ in 0..64 {
                     gate.wait();
-                    assert_eq!(heap.mirror(0, handle_a, true), Some(a_view.clone()));
+                    if heap.mirror(0, handle_a, true) != Some(a_view.clone()) {
+                        bad_returns.fetch_add(1, Ordering::Relaxed);
+                    }
                     gate.wait();
                 }
             });
             let right = scope.spawn(|| {
                 for _ in 0..64 {
                     gate.wait();
-                    assert_eq!(heap.mirror(0, handle_b, true), Some(b_view.clone()));
+                    if heap.mirror(0, handle_b, true) != Some(b_view.clone()) {
+                        bad_returns.fetch_add(1, Ordering::Relaxed);
+                    }
                     gate.wait();
                 }
             });
             for _ in 0..64 {
                 gate.wait();
                 gate.wait();
+                // No writer is between the two barriers now. Read the
+                // made-key and resource owner under the same slot lock:
+                // whichever generation won, the actual retained D3D12
+                // resource must be the one that generation names.
+                let _slot = heap.made.lock(0);
+                let owner_matches = match heap.made.get(0) {
+                    Some(key) if key == key_a => heap.shows(0, &first.buffer) == Some(true),
+                    Some(key) if key == key_b => heap.shows(0, &second.buffer) == Some(true),
+                    _ => false,
+                };
+                if !owner_matches {
+                    bad_owners.fetch_add(1, Ordering::Relaxed);
+                }
             }
             left.join().expect("first mirror recording thread");
             right.join().expect("second mirror recording thread");
         });
+        assert_eq!(bad_returns.load(Ordering::Relaxed), 0, "mirror must return each title record");
+        assert_eq!(bad_owners.load(Ordering::Relaxed), 0, "made generation must keep its GPU resource");
 
         // Canonical last write is B; the cached key, resource owner and
         // actual GPU-visible CBV must all agree, regardless of race order.
