@@ -41,9 +41,10 @@ param(
     # Only when supplied: first-boot watchdog, file logs and memory sampling.
     [ValidateRange(0, 1800)][int]$MaxSeconds = 0,
     [string]$LogDir = '',
-    [ValidateRange(1, 16)][double]$MinFreeGB = 2,
-    # The opt-in I4.3 pressure-census profile needs a faster OS memory guard.
-    # The default 3-second sample remains unchanged for other launches.
+    # I4.6 bounded first-boot tests use exactly 500 / 1024 GiB and 1-s polling;
+    # standalone/unbounded launch behavior remains unchanged.
+    [ValidateRange(0.48828125, 16)][double]$MinFreeGB = 2,
+    # The dedicated first-boot wrapper explicitly selects 1-second polling.
     [ValidateSet(1, 3)][int]$GuardPollSeconds = 3
 )
 $settings = @{
@@ -185,10 +186,12 @@ try {
             break
         }
         $freeGB = -1.0
+        $memoryQueryFailed = $false
         try {
             $freeGB = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory * 1KB / 1GB
         } catch {
             Write-Warning "Free-RAM query failed: $($_.Exception.Message)"
+            $memoryQueryFailed = $true
         }
         $privateGB = $process.PrivateMemorySize64 / 1GB
         $workingGB = $process.WorkingSet64 / 1GB
@@ -202,8 +205,16 @@ try {
             Add-Content -LiteralPath $memoryCsv -Encoding Ascii
         $previousCpuSeconds = $cpuSeconds
         $previousElapsed = $elapsed
+        if ($memoryQueryFailed) {
+            $stopReason = 'free-RAM query unavailable; fail-closed bounded diagnostic launch'
+            break
+        }
         if ($freeGB -ge 0 -and $freeGB -lt $MinFreeGB) {
-            $stopReason = "free system memory under $MinFreeGB GiB"
+            $stopReason = if ($MinFreeGB -eq (500.0 / 1024.0)) {
+                'free system memory under 500 MiB'
+            } else {
+                "free system memory under $MinFreeGB GiB"
+            }
             break
         }
     }

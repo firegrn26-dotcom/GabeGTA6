@@ -17,6 +17,13 @@ libraries (kernelx, xgameruntime, d3d12_xs) and a GFX10 (RDNA2) to DXIL shader
 recompiler on Direct3D 12, with a compute fallback for mesh shaders on
 Pascal. No game files are included; bring your own dump.
 
+**GTX 1080 Ti experimental I4.6 (2026-11-29):** The bounded
+`scripts/first-boot-1080ti.ps1 -Run` diagnostic profiles now use the
+user-requested **500 MiB free-system-RAM stop threshold**, polled once
+per second. This is **not a safe OS reserve**; Windows can freeze before
+the guard fires. The ordinary, unbounded launcher defaults are unchanged.
+See [I4.5 real results and I4.6 protocol](docs/cp02i-i46-real-i45-heaptrace-500mib-guard.md).
+
 **Este repositório não tem nenhum arquivo, código ou asset do jogo.** Você
 precisa da sua própria cópia, tirada do seu Xbox. O projeto não tem ligação com
 a desenvolvedora nem com a distribuidora do jogo.

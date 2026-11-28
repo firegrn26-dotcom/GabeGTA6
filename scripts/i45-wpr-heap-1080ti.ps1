@@ -1,7 +1,8 @@
 # CP-02I I4.5: bounded Windows Performance Recorder heap call-stack trace.
 # Elevated recorder only. NEVER launches the untrusted/title game process.
 # Start the game from a SEPARATE, non-elevated PowerShell via the normal
-# first-boot-1080ti.ps1 -WprTraceGuard (8-GiB system-RAM floor).
+# first-boot-1080ti.ps1 -WprTraceGuard (I4.6: 500-MiB game watchdog;
+# this recorder independently stops tracing below 6 GiB free RAM).
 # This script temporarily enables IFEO heap tracing for victory.exe.
 # The -Cleanup switch disables that setting if a prior recorder was interrupted.
 param(
@@ -16,6 +17,13 @@ $bundle = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $firstBoot = Join-Path $PSScriptRoot 'first-boot-1080ti.ps1'
 $victory = Join-Path $bundle 'target\diag\victory.exe'
 
+function Test-I45ActiveTraceFlags {
+    param([object]$Existing)
+    # WPR's normal 'disable' leaves TracingFlags=0 in some Windows builds.
+    # That zero is inactive and must not force manual registry edits.
+    return ($null -ne $Existing -and [uint32]$Existing.TracingFlags -ne 0)
+}
+
 if ($SelfTest) {
     foreach ($path in @($PSCommandPath, $firstBoot)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing script: $path" }
@@ -25,6 +33,11 @@ if ($SelfTest) {
         if ($errors.Count -ne 0) { throw "PowerShell parse errors in ${path}: $($errors | Out-String)" }
     }
     if ($Record -or $Cleanup) { throw 'SelfTest cannot be combined with changes to WPR or IFEO.' }
+    if ((Test-I45ActiveTraceFlags $null) -or
+        (Test-I45ActiveTraceFlags ([pscustomobject]@{ TracingFlags = 0 })) -or
+        -not (Test-I45ActiveTraceFlags ([pscustomobject]@{ TracingFlags = 1 }))) {
+        throw 'I4.6 inactive IFEO TracingFlags=0 regression.'
+    }
     Write-Host 'CP-02I I4.5 PS5.1 self-test PASS (WPR/IFEO and game untouched)'
     return
 }
@@ -64,8 +77,8 @@ if (@(Get-Process -Name victory -ErrorAction SilentlyContinue).Count -gt 0) {
 $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\victory.exe'
 if (Test-Path -LiteralPath $ifeo) {
     $existing = Get-ItemProperty -LiteralPath $ifeo -Name TracingFlags -ErrorAction SilentlyContinue
-    if ($null -ne $existing) {
-        throw 'victory.exe already has IFEO TracingFlags. Refusing to overwrite another tracing setup; investigate or clean it up explicitly.'
+    if (Test-I45ActiveTraceFlags $existing) {
+        throw 'victory.exe has nonzero IFEO TracingFlags. Refusing to overwrite an active tracing setup.'
     }
 }
 
@@ -117,7 +130,7 @@ try {
 
     Write-Host 'I4.5 WPR Heap is RECORDING. Start the game NOW in your separate NON-ADMIN PowerShell.' -ForegroundColor Yellow
     Write-Host "Maximum recording $MaxSeconds s. Recorder does NOT launch the game. Trace: $trace"
-    Write-Host 'The game command MUST include -WprTraceGuard to stop at 8 GiB free RAM.'
+    Write-Host 'The game command MUST include -WprTraceGuard (500 MiB game guard); this recorder stops tracing if free RAM is below 6 GiB.'
 
     for ($sec = 0; $sec -lt $MaxSeconds; $sec++) {
         Start-Sleep -Seconds 1
