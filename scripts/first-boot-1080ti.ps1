@@ -16,6 +16,8 @@
 # window only if it covers the full range of a newly named window.
 # CP-02I I4.2 -OwnerCensus enables a separate non-mutating window-owner
 # report. It cannot, and does not, retire any GPU resource.
+# CP-02I I4.3 -PressureMap opts into one additional VirtualQuery census
+# when host private bytes are >=10 GiB and system RAM falls to <=6 GiB.
 # Example:
 #   .\scripts\first-boot-1080ti.ps1 -GameExe 'D:\MyGame\game_scarlett_master.exe' -Run -ScanExe
 param(
@@ -29,6 +31,7 @@ param(
     [switch]$MemoryPolicy,
     [switch]$CoveringWindows,
     [switch]$OwnerCensus,
+    [switch]$PressureMap,
     [ValidateRange(0, 8192)][int]$WindowBudgetMB = 0,
     [ValidateRange(30, 900)][int]$MaxSeconds = 180,
     [string]$LogDir = ''
@@ -47,6 +50,7 @@ function New-Cp02eLaunchOptions {
         [bool]$Policy = $false,
         [bool]$Covering = $false,
         [bool]$Owners = $false,
+        [bool]$Pressure = $false,
         [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
@@ -100,6 +104,9 @@ function New-Cp02eLaunchOptions {
     if ($Owners) {
         $options.More.VICTORY_I42_WINDOW_OWNERS = '1'
     }
+    if ($Pressure) {
+        $options.More.VICTORY_I43_PRESSURE_MAP = '1'
+    }
     if ($Grid1M) {
         # Smaller windows only for asks with known lengths. Unsized GPU root
         # views retain their existing 4-MiB span, avoiding read truncation.
@@ -129,6 +136,7 @@ if ($SelfTest) {
     $policyOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Policy $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $coverOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Covering $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $ownerOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
+    $pressureOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -Pressure $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
     }
@@ -190,6 +198,19 @@ if ($SelfTest) {
         $coverOptions.More.ContainsKey('VICTORY_I42_WINDOW_OWNERS')) {
         throw 'CP-02I I4.2 owner census must be opt-in, diagnostic-only and watchdog bounded.'
     }
+    if ($pressureOptions.More.VICTORY_I43_PRESSURE_MAP -ne '1' -or
+        $pressureOptions.MinFreeGB -ne 2 -or $pressureOptions.MaxSeconds -ne 90 -or
+        -not $pressureOptions.ContainsKey('Safe') -or
+        $pressureOptions.More.VICTORY_WINDOW_BUDGET_MB -ne '2048' -or
+        $pressureOptions.More.VICTORY_MEMORY_CATEGORIES -ne '1' -or
+        $pressureOptions.More.VICTORY_MEMORY_MAP -ne '2' -or
+        $pressureOptions.More.VICTORY_I42_WINDOW_OWNERS -ne '1' -or
+        $pressureOptions.More.ContainsKey('VICTORY_I4_EARLY_PRESSURE') -or
+        $pressureOptions.More.ContainsKey('VICTORY_I41_COVERING_WINDOWS') -or
+        $ownerOptions.More.ContainsKey('VICTORY_I43_PRESSURE_MAP') -or
+        $censusOptions.More.ContainsKey('VICTORY_I43_PRESSURE_MAP')) {
+        throw 'CP-02I I4.3 must add only one opt-in pressure map with the 2-GiB guard preserved.'
+    }
     Write-Host 'CP-02E PS5.1 self-test PASS (game execution not attempted)'
     return
 }
@@ -242,10 +263,11 @@ $metadata = @(
     "Host executable: $victory",
     "Host executable SHA256: $((Get-FileHash -LiteralPath $victory -Algorithm SHA256).Hash)",
     "I3 optional CPU window budget (MiB; zero disables): $WindowBudgetMB",
-    "I4 memory diagnostics: $([bool]($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus))",
+    "I4 memory diagnostics: $([bool]($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus -or $PressureMap))",
     "I4 early-memory policy: $([bool]$MemoryPolicy)",
     "I4.1 covering-window reuse: $([bool]$CoveringWindows)",
     "I4.2 non-mutating window-owner census: $([bool]$OwnerCensus)",
+    "I4.3 pressure-triggered VirtualQuery census: $([bool]$PressureMap)",
     "GPU cache: $env:VICTORY_CACHE_DIR",
     "Save data: $env:VICTORY_DATA_DIR",
     "Logs: $LogDir"
@@ -286,6 +308,10 @@ if (-not $Run) {
 if ($WindowGrid1M -and -not $Performance) {
     throw '-WindowGrid1M requires the explicit -Performance switch.'
 }
+if ($Run -and $PressureMap -and (-not $OwnerCensus -or $WindowBudgetMB -ne 2048 -or
+    $Performance -or $WindowGrid1M -or $CoveringWindows -or $MemoryPolicy)) {
+    throw '-PressureMap requires -OwnerCensus -WindowBudgetMB 2048, Safe mode, and no other memory experiments.'
+}
 
 Write-Warning 'Experimental first boot: title PSO, root resources and GPU indirect behavior remain incomplete.'
 Write-Warning 'An unknown or untrusted game executable is NOT made safe by this diagnostic tool.'
@@ -298,7 +324,7 @@ if ($WindowGrid1M) {
 if ($WindowBudgetMB -gt 0) {
     Write-Warning "CP-02I I3 opt-in RAM cap: $WindowBudgetMB MiB. Idle CPU windows may be recopied; measure both RAM and frame time."
 }
-if ($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus) {
+if ($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus -or $PressureMap) {
     Write-Warning 'CP-02I I4 memory census enabled: address-space walks can temporarily delay rendering.'
 }
 if ($MemoryPolicy) {
@@ -310,17 +336,21 @@ if ($CoveringWindows) {
 if ($OwnerCensus) {
     Write-Warning 'CP-02I I4.2: measuring COM/Arc owner groups and submission counters; no GPU resources will be freed.'
 }
+if ($PressureMap) {
+    Write-Warning 'CP-02I I4.3: one extra, potentially blocking memory-map walk at <=6 GiB free RAM and >=10 GiB private bytes; no memory will be reclaimed.'
+}
 $mode = if ($WindowGrid1M) { 'Performance + CP-02H 1-MiB sized windows' } elseif ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
 if ($WindowBudgetMB -gt 0) { $mode += " + I3 CPU window budget $WindowBudgetMB MiB" }
-if ($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus) { $mode += ' + I4 memory census' }
+if ($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus -or $PressureMap) { $mode += ' + I4 memory census' }
 if ($MemoryPolicy) { $mode += ' + I4 early-memory policy' }
 if ($CoveringWindows) { $mode += ' + I4.1 full-coverage window reuse' }
 if ($OwnerCensus) { $mode += ' + I4.2 window-owner census' }
+if ($PressureMap) { $mode += ' + I4.3 pressure memory map' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
 $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
-    -Census ([bool]($MemoryDiagnostics -or $OwnerCensus)) -Policy ([bool]$MemoryPolicy) `
-    -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) `
+    -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
+    -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch

@@ -625,6 +625,38 @@ fn window_owners() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_I42_WINDOW_OWNERS"))
 }
 
+/// I4.3's one extra VirtualQuery/working-set snapshot while host RAM is
+/// falling rapidly. It remains opt-in; the ordinary memory-map cadence is
+/// unchanged. The address-space walk can delay title memory operations.
+fn pressure_memory_map() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_I43_PRESSURE_MAP"))
+}
+
+/// A single extra map near the measured I4.2 loading spike, not at boot or
+/// whenever other applications happen to consume system RAM. Both inputs are
+/// from the same already-sampled log_memory() call; this is not a watchdog.
+fn i43_pressure_map_due(enabled: bool, already_requested: bool, free: u64, private: u64) -> bool {
+    const GIB: u64 = 1 << 30;
+    enabled && !already_requested && free <= 6 * GIB && private >= 10 * GIB
+}
+
+#[cfg(test)]
+mod pressure_map_tests {
+    use super::i43_pressure_map_due;
+
+    #[test]
+    fn i43_pressure_map_fires_only_under_title_private_growth_and_once() {
+        const GIB: u64 = 1 << 30;
+        assert!(!i43_pressure_map_due(false, false, 3 * GIB, 20 * GIB));
+        assert!(!i43_pressure_map_due(true, true, 3 * GIB, 20 * GIB));
+        assert!(!i43_pressure_map_due(true, false, 6 * GIB + 1, 20 * GIB));
+        assert!(!i43_pressure_map_due(true, false, 6 * GIB, 10 * GIB - 1));
+        assert!(i43_pressure_map_due(true, false, 6 * GIB, 10 * GIB));
+        assert!(i43_pressure_map_due(true, false, 0, 20 * GIB));
+    }
+}
+
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
@@ -834,17 +866,40 @@ fn log_memory() {
     if let Some(h) = crate::host::host() {
         h.log_video_memory("with the memory line");
     }
-    // What else holds memory: the map, on a thread of its own, with every
-    // sixth line; and what the shader table and the pipeline library keep.
+    // The regular map runs at its configured cadence; I4.3 can request one
+    // extra snapshot at the actual high-growth stage. Never overlap two
+    // VirtualQuery walks: they stall page faults and the submitting thread.
     static LINES: AtomicU64 = AtomicU64::new(0);
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PRESSURE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let every = memory_map();
-    if every > 0 && LINES.fetch_add(1, Relaxed) % every == every - 1 && !WALKING.swap(true, Relaxed) {
-        let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(|| {
+    let line = LINES.fetch_add(1, Relaxed);
+    let regular = every > 0 && line % every == every - 1;
+    let pressure = i43_pressure_map_due(
+        pressure_memory_map(),
+        PRESSURE_REQUESTED.load(Relaxed),
+        free,
+        private,
+    );
+    if (regular || pressure) && !WALKING.swap(true, Relaxed) {
+        if pressure {
+            PRESSURE_REQUESTED.store(true, Relaxed);
+        }
+        let walk = std::thread::Builder::new().name("victory-memory-map".into()).spawn(move || {
+            if pressure {
+                tracing::info!(
+                    "CP-02I I4.3 pressure memory map requested: free physical {} MiB, private {} MiB; one extra snapshot, not a RAM release",
+                    free >> 20,
+                    private >> 20
+                );
+            }
             log_memory_map();
             WALKING.store(false, Relaxed);
         });
         if walk.is_err() {
+            if pressure {
+                PRESSURE_REQUESTED.store(false, Relaxed);
+            }
             WALKING.store(false, Relaxed);
         }
     }
