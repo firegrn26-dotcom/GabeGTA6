@@ -2,6 +2,9 @@
 # Only uses local game files. No uploads, automatic downloads or admin rights.
 # PowerShell 5.1, Windows 11. Initially uses the conservative Series S/720p
 # Pascal fallback in play-1060.ps1, with bounded runtime and local logs.
+# The optional -Performance switch enables the upstream's faster CPU paths
+# (thin command lists, renderer ports 1/2, joined submissions). The default
+# remains Safe. Both modes preserve the free-RAM watchdog and timeout.
 # Example:
 #   .\scripts\first-boot-1080ti.ps1 -GameExe 'D:\MyGame\game_scarlett_master.exe' -Run -ScanExe
 param(
@@ -9,6 +12,7 @@ param(
     [switch]$Run,
     [switch]$ScanExe,
     [switch]$SelfTest,
+    [switch]$Performance,
     [ValidateRange(30, 900)][int]$MaxSeconds = 180,
     [string]$LogDir = ''
 )
@@ -18,6 +22,37 @@ $play = Join-Path $PSScriptRoot 'play-1060.ps1'
 $victory = Join-Path $bundle 'target\diag\victory.exe'
 $agility = Join-Path $bundle 'target\diag\D3D12\D3D12Core.dll'
 
+function New-Cp02eLaunchOptions {
+    param(
+        [bool]$FastMode,
+        [string]$TargetExe,
+        [int]$Seconds,
+        [string]$DiagnosticsDir
+    )
+    $options = @{
+        Exe = $TargetExe
+        Scale = 0.5
+        MipDrop = 3
+        Hud = $true
+        MaxSeconds = $Seconds
+        LogDir = $DiagnosticsDir
+        MinFreeGB = 2
+        More = @{
+            VICTORY_CARD_BUFFERS_MB = '1536'
+            VICTORY_CARD_WINDOWS_MB = '768'
+            VICTORY_TEXTURE_ROOM_PERCENT = '80'
+            # Preserve the conservative GPU fallback in both A/B profiles.
+            # Only CPU/list/descriptor/upload scheduling changes on opt-in.
+            VICTORY_UNDER_WIDE = '0'
+            VICTORY_LAND_ECHO = '0'
+            VICTORY_LOG = 'info'
+            VICTORY_D3D12_DRED = 'light'
+        }
+    }
+    if (-not $FastMode) { $options.Safe = $true }
+    return $options
+}
+
 if ($SelfTest) {
     # CI must run this in Windows PowerShell 5.1, without a GPU or game files.
     foreach ($path in @($PSCommandPath, $play)) {
@@ -26,6 +61,17 @@ if ($SelfTest) {
         $errors = $null
         $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
         if ($errors.Count -ne 0) { throw "PowerShell syntax errors in ${path}: $($errors | Out-String)" }
+    }
+    $safeOptions = New-Cp02eLaunchOptions -FastMode $false -TargetExe 'X:\fixture.exe' -Seconds 180 -DiagnosticsDir 'X:\logs'
+    $fastOptions = New-Cp02eLaunchOptions -FastMode $true -TargetExe 'X:\fixture.exe' -Seconds 360 -DiagnosticsDir 'X:\logs'
+    if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
+        throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
+    }
+    foreach ($options in @($safeOptions, $fastOptions)) {
+        if ($options.MinFreeGB -ne 2 -or $options.MipDrop -ne 3 -or $options.Scale -ne 0.5 -or
+            $options.More.VICTORY_UNDER_WIDE -ne '0' -or $options.More.VICTORY_LAND_ECHO -ne '0') {
+            throw 'Performance selection must not relax the RAM guard or graphics-safety preset.'
+        }
     }
     Write-Host 'CP-02E PS5.1 self-test PASS (game execution not attempted)'
     return
@@ -117,14 +163,13 @@ if (-not $Run) {
 
 Write-Warning 'Experimental first boot: title PSO, root resources and GPU indirect behavior remain incomplete.'
 Write-Warning 'An unknown or untrusted game executable is NOT made safe by this diagnostic tool.'
-Write-Host "Launching at 1280x720 (Series S, Safe, MipDrop 3), capped at $MaxSeconds seconds."
+if ($Performance) {
+    Write-Warning 'OPT-IN performance experiment: renderer CPU shortcuts may change title behavior; stop on artifacts, TDR or new errors.'
+}
+$mode = if ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
+Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
-& $play -Exe $GameExe -Safe -Scale 0.5 -MipDrop 3 -Hud -MaxSeconds $MaxSeconds `
-    -LogDir $LogDir -MinFreeGB 2 -More @{
-        VICTORY_CARD_BUFFERS_MB = '1536'
-        VICTORY_CARD_WINDOWS_MB = '768'
-        VICTORY_TEXTURE_ROOM_PERCENT = '80'
-        VICTORY_LOG = 'info'
-        VICTORY_D3D12_DRED = 'light'
-    }
+$launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -TargetExe $GameExe `
+    -Seconds $MaxSeconds -DiagnosticsDir $LogDir
+& $play @launch
 Write-Host "CP-02E finished. Keep the files in $LogDir for our analysis; do not upload game assets."

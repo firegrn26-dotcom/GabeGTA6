@@ -13,6 +13,7 @@
 # -AutoEnter presses Enter (the A button) for you at 6, 8, 10, 12 and 15 s, past the
 #            user screen ("Player (A)"); diag build only (VICTORY_KEYS), works without focus
 # -More     other settings: -More @{VICTORY_PANEL='1'}
+# -MaxSeconds >0: guarded diagnostics also sample process working set and CPU
 #
 # What differs from scripts\play.ps1 (made for a 24 GB RX 7900 XTX and 64 GB of RAM):
 # - the Series S profile and a 720p display: the title renders less and keeps its own
@@ -154,7 +155,7 @@ $logBase = Join-Path $LogDir "cp02e-first-boot-$stamp"
 $stdoutLog = "$logBase.stdout.log"
 $stderrLog = "$logBase.stderr.log"
 $memoryCsv = "$logBase.memory.csv"
-'seconds,private_gb,free_gb' | Set-Content -LiteralPath $memoryCsv -Encoding Ascii
+'seconds,private_gb,free_gb,working_set_gb,cpu_total_s,cpu_cores_busy' | Set-Content -LiteralPath $memoryCsv -Encoding Ascii
 Write-Host "CP-02E game output: $stdoutLog"
 Write-Host "CP-02E game errors: $stderrLog"
 Write-Host "CP-02E memory data: $memoryCsv"
@@ -167,6 +168,9 @@ $process = Start-Process -FilePath $victory -ArgumentList $arguments -WorkingDir
     -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
 $started = Get-Date
 $stopReason = $null
+$killedByGuard = $false
+$previousCpuSeconds = 0.0
+$previousElapsed = 0.0
 try {
     while (-not $process.HasExited) {
         Start-Sleep -Seconds 3
@@ -184,8 +188,17 @@ try {
             Write-Warning "Free-RAM query failed: $($_.Exception.Message)"
         }
         $privateGB = $process.PrivateMemorySize64 / 1GB
-        [string]::Format([cultureinfo]::InvariantCulture, '{0:F0},{1:F2},{2:F2}',
-            $elapsed, $privateGB, $freeGB) | Add-Content -LiteralPath $memoryCsv -Encoding Ascii
+        $workingGB = $process.WorkingSet64 / 1GB
+        $cpuSeconds = $process.TotalProcessorTime.TotalSeconds
+        $sampleSeconds = $elapsed - $previousElapsed
+        $busyCores = if ($sampleSeconds -gt 0) {
+            [math]::Max(0, ($cpuSeconds - $previousCpuSeconds) / $sampleSeconds)
+        } else { 0.0 }
+        [string]::Format([cultureinfo]::InvariantCulture, '{0:F0},{1:F2},{2:F2},{3:F2},{4:F2},{5:F2}',
+            $elapsed, $privateGB, $freeGB, $workingGB, $cpuSeconds, $busyCores) |
+            Add-Content -LiteralPath $memoryCsv -Encoding Ascii
+        $previousCpuSeconds = $cpuSeconds
+        $previousElapsed = $elapsed
         if ($freeGB -ge 0 -and $freeGB -lt $MinFreeGB) {
             $stopReason = "free system memory under $MinFreeGB GiB"
             break
@@ -195,10 +208,12 @@ try {
     $process.Refresh()
     if (-not $process.HasExited) {
         Write-Warning "Stopping CP-02E first boot: $stopReason"
+        $killedByGuard = $true
         Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
         $process.WaitForExit()
     }
 }
 $process.Refresh()
-Write-Host "CP-02E exit code: $($process.ExitCode); reason: $stopReason"
+$exitText = if ($killedByGuard) { 'watchdog-killed (no title exit code)' } else { [string]$process.ExitCode }
+Write-Host "CP-02E exit: $exitText; reason: $stopReason"
 Write-Host "CP-02E logs retained at: $LogDir"
