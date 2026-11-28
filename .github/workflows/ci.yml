@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory, diag-cp02i-vram-placement-probe, diag-cp02i-window-alias-reuse, diag-cp02i-warp-alias-readback, diag-cp02i-warp-cbv-shader, diag-cp02i-descriptor-consistency, diag-cp02i-warp-srv-uav-rebind]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory, diag-cp02i-vram-placement-probe, diag-cp02i-window-alias-reuse, diag-cp02i-warp-alias-readback, diag-cp02i-warp-cbv-shader, diag-cp02i-descriptor-consistency, diag-cp02i-warp-srv-uav-rebind, diag-cp02i-parallel-descriptor-lifetime]
 
 permissions:
   contents: read
@@ -78,6 +78,16 @@ jobs:
         run: >-
           cargo test --locked -p victory-gpu --all-features --lib
           aliased_windows_srv_uav_rebind_after_gpu_fence_on_warp
+          -- --ignored --nocapture --test-threads=1
+      - name: CP-02I WARP parallel descriptor slots and pre-submit resource lifetime
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_WINDOW_KB: '1024'
+          VICTORY_CARD_WINDOWS_MB: '0'
+          VICTORY_D3D12_DEBUG: '1'
+        run: >-
+          cargo test --locked -p victory-gpu --all-features --lib
+          concurrent_aliased_descriptor_lists_keep_resources_until_fence_on_warp
           -- --ignored --nocapture --test-threads=1
       - name: CP-02D aggregate compute descriptor budget (must run)
         run: >-
