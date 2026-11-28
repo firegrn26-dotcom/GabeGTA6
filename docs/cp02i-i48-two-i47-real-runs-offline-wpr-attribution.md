@@ -154,3 +154,49 @@ Sources:
 
 The current evidence does not yet justify freeing GPU resources while
 fences are outstanding or blaming a specific driver/module.
+
+## I4.8 actual repeat with the unchanged one-command recorder
+
+Received 2026-11-29 (Moscow time): `I47-shareable-logs(2).zip`,
+`I47-console.log`, `I45-trace-summary(2).txt` and an orchestrator
+`I47-recorder-stop(1).txt`. These describe **one new run**, not four
+independent experiments. It used the CI-built I4.8 host SHA256
+`8CEAD5093BC4CC1B57599145E3AAD90250F89AC53575D82BFE89858AA89DAA32`,
+same title executable SHA256 as before, and script paths from the I4.8
+package. The owner reported 25.6 GiB available on C: before starting.
+
+The first-boot stamp was `20261129-015842`, the run directory
+`I47-20261129-015838`. The PowerShell 5.1 one-command self-test passed,
+preflight validated the GTX 1080 Ti and Direct3D 12, and the controller
+started the game without elevation after WPR readiness. The game again
+tripped the 500-MiB-free-RAM watchdog. The final CSV sample at 66 s
+reported private **22.88 GiB**, working set **21.64 GiB**, free physical
+**0.32 GiB**. Thus I4.8 has not fixed the RAM spike; I4.8 only adds an
+offline reporter, not an allocator change.
+
+The third run's shape is closely aligned with the earlier traced run:
+
+| Run with WPR | WPR I4.7 | New I4.8 repeat |
+|---|---:|---:|
+| Private at about 45 s | 14.82 GiB | 14.92 GiB |
+| Private near final sample | 23.09 GiB (t67) | 22.88 GiB (t66) |
+| Free physical near final sample | 0.33 GiB | 0.32 GiB |
+| Native process heap segments during late heavy pressure | 5858 MiB (5779 resident) | 5817 MiB (5738 resident) |
+| Both COM and Arc owners at late I4.2 census | 607 / 2628 MiB | 598 / 2580 MiB |
+| WPR recording lifetime | 55.3 s | 54.3 s |
+| WPR recording stop | below 5 GiB free **disk** | below 6 GiB free **RAM** |
+| ETL saved / IFEO disabled | true / true | true / true |
+
+The new WPR ETL location, **owner's PC only**:
+
+```text
+C:\Users\FireGreen\Downloads\GabeGTA6-I48-windows\GabeGTA6-I48-windows\logs\I47-20261129-015838\wpr-heap\I45-heap-allocation-stacks.etl
+```
+
+The new `I47-shareable-logs(2).zip` still contains **no ETL** and no
+allocation stack attribution. The owner said the previous I4.7 version
+and its reports were deleted, so the new ETL becomes the primary trace
+to inspect. Do **not** run the game again while it remains available.
+Run the I4.8 offline script against **this new path**. Retain the ETL
+even after producing `I48-shareable-heap-report.zip`, since a later
+symbol-enabled or WPA analysis may be necessary.
