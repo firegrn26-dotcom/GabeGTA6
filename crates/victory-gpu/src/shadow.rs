@@ -5717,6 +5717,34 @@ fn window_alias_keys<T>(map: &BTreeMap<(u64, u64), Arc<T>>) -> std::collections:
     groups
 }
 
+/// I4.1: optionally reuse the *actual backing copy* of a longer window when
+/// a later request has its own name but is entirely inside that copy. A
+/// partial overlap is never enough, especially for an unsized root view.
+/// This is experimental: the default 4-MiB path retains I4 behaviour.
+fn i41_covering_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_I41_COVERING_WINDOWS").is_some_and(|v| v == "1"))
+}
+
+/// Look at each backing object's full extent, not its potentially smaller
+/// alias key. The smallest covering allocation avoids needless large views.
+fn covering_copy<T>(
+    windows: &BTreeMap<(u64, u64), Arc<T>>,
+    named: (u64, u64),
+    extent: impl Fn(&T) -> (u64, u64),
+) -> Option<Arc<T>> {
+    let needed_end = named.0.checked_add(named.1)?;
+    windows
+        .values()
+        .filter_map(|copy| {
+            let (start, bytes) = extent(copy);
+            (start <= named.0 && start.checked_add(bytes).is_some_and(|end| end >= needed_end))
+                .then_some((bytes, copy))
+        })
+        .min_by_key(|&(bytes, _)| bytes)
+        .map(|(_, copy)| copy.clone())
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5768,6 +5796,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         // The smaller name is permanently bound to the original complete
         // cell. Its descriptor's GPU offset is taken from `shadow.start`,
         // and later updates use this exact Arc even if more windows appear.
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        WINDOW_ALIASES[0].fetch_add(1, Ordering::Relaxed);
+        WINDOW_ALIASES[1].fetch_add(len, Ordering::Relaxed);
+        LIVE_WINDOW_ALIASES.fetch_add(1, Ordering::Relaxed);
+        return Some(shadow);
+    }
+    if !fine() && i41_covering_windows()
+        && let Some(shadow) = covering_copy(&map, (start, len), |copy| (copy.start, copy.len))
+    {
+        // Use the exact same Shadow, COM buffer and page-change bookkeeping.
+        // Its full range covers the new named key, including the 4-MiB tail
+        // of unsized root views. All aliases stay in the map while any GPU
+        // list or descriptor retains an external reference.
         note(&shadow);
         map.insert((start, len), shadow.clone());
         WINDOW_ALIASES[0].fetch_add(1, Ordering::Relaxed);
@@ -5967,10 +6009,42 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, evictable_window_budget, grid, holder, longest_tail,
+        WINDOW, cover, covering_copy, default_card_limits_mb, evictable_window_budget, grid, holder, longest_tail,
         named_covering_cell, resolve_card_limits, tail_of, window_alias_keys, window_of, window_victims,
     };
     use std::{collections::BTreeMap, sync::Arc};
+
+    #[test]
+    fn i41_covering_copy_reuses_full_backing_only_for_complete_ranges() {
+        const M: u64 = 1 << 20;
+        let base = 0x9_0000_0000;
+        let outer = Arc::new((base, 8 * M));
+        let mut map = BTreeMap::from([((base, 8 * M), outer.clone())]);
+
+        // A second, unsized 4-MiB root view is valid only when the entire
+        // cell (not just the actual 4-byte read) fits the older backing.
+        let named = (base + 4 * M, 4 * M);
+        let alias = covering_copy(&map, named, |range| *range).expect("full root cell covered");
+        assert!(Arc::ptr_eq(&outer, &alias));
+        map.insert(named, alias.clone());
+
+        // The map key of the alias is smaller; a later name still discovers
+        // the full *backing* extent rather than treating the alias as its own
+        // allocation. All map entries must preserve the same Arc identity.
+        let later = covering_copy(&map, (base + 5 * M, M), |range| *range).unwrap();
+        assert!(Arc::ptr_eq(&outer, &later));
+        assert!(covering_copy(&map, (base + 6 * M, 4 * M), |range| *range).is_none());
+        assert!(covering_copy(&map, (base + 8 * M, 4 * M), |range| *range).is_none());
+        assert!(covering_copy(&map, (base, 12 * M), |range| *range).is_none());
+        assert!(covering_copy(&map, (u64::MAX - 1, 4), |range| *range).is_none());
+
+        drop(later);
+        drop(alias);
+        assert_eq!(Arc::strong_count(&outer), 3); // original + two names
+        map.remove(&named);
+        map.remove(&(base, 8 * M));
+        assert_eq!(Arc::strong_count(&outer), 1);
+    }
 
     #[test]
     fn a_sized_window_can_share_an_existing_complete_cell_not_an_unsized_view() {
@@ -6017,6 +6091,154 @@ mod window_tests {
             map.remove(key);
         }
         assert!(map.is_empty());
+    }
+
+    /// A long copy is requested first. A later unsized root view must reuse
+    /// it only when the *entire* 4-MiB cell is covered. An actual WARP shader
+    /// then reads both named ranges after the registry owners have gone;
+    /// descriptor COM references must keep the shared backing alive until
+    /// the GPU fence. No descriptor is rewritten while the GPU uses it.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run separately with WARP, 4-MiB windows and I4.1 opt-in"]
+    fn i41_covering_unsized_alias_reads_after_registry_release_on_warp() {
+        use super::{LOOSE, find, window};
+        use crate::descriptor::host::HostHeap;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        assert_eq!(window(), WINDOW);
+        assert!(super::i41_covering_windows());
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("VICTORY_CARD_WINDOWS_MB").as_deref(), Ok("0"));
+        let host = crate::host::host().expect("WARP device");
+        let device = &host.device;
+        let mut title = vec![0u8; 4 * WINDOW as usize];
+        let origin = title.as_ptr() as usize;
+        let cell = origin.next_multiple_of(WINDOW as usize);
+        assert!(cell + 2 * WINDOW as usize <= origin + title.len());
+        let a = cell + 0x1000;
+        let b = cell + WINDOW as usize + 0x2000;
+        let (va, vb) = (0x0abc_1234u32, 0x5678_def0u32);
+        title[a - origin..a - origin + 4].copy_from_slice(&va.to_le_bytes());
+        title[b - origin..b - origin + 4].copy_from_slice(&vb.to_le_bytes());
+
+        let full = find(a as u64, WINDOW + 0x1000).expect("8-MiB backing");
+        let unsized = find(b as u64, 1).expect("unsized 4-MiB alias");
+        assert_eq!((full.start, full.len), (cell as u64, 2 * WINDOW));
+        assert!(Arc::ptr_eq(&full, &unsized), "no separate overlapping 4-MiB copy");
+        full.update(a, 4);
+        full.update(b, 4);
+
+        let heap = HostHeap::new(false, 3).expect("shader-visible descriptor heap");
+        heap.raw_at(0, &full.buffer, a as u64 - full.start, 4);
+        heap.raw_at(1, &unsized.buffer, b as u64 - unsized.start, 4);
+        let mut output: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut output,
+            )
+        }
+        .expect("output resource");
+        let output = output.expect("output resource");
+        heap.raw_uav_at(2, &output, 0, 8);
+        let back = host.read_back_buffer(8).expect("GPU readback");
+
+        const SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2)), DescriptorTable(UAV(u0))"
+ByteAddressBuffer first : register(t0);
+ByteAddressBuffer second : register(t1);
+RWByteAddressBuffer result : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {
+    result.Store(0, first.Load(0));
+    result.Store(4, second.Load(0));
+}
+"#;
+        let shader = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile covering window shader");
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &shader) }
+            .expect("root signature");
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: shader.as_ptr().cast(),
+                    BytecodeLength: shader.len(),
+                },
+                ..Default::default()
+            })
+        }
+        .expect("compute PSO");
+        let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+            .expect("command allocator");
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }
+        .expect("GPU list");
+        unsafe {
+            list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootDescriptorTable(0, heap.gpu_handle(0));
+            list.SetComputeRootDescriptorTable(1, heap.gpu_handle(2));
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(
+                &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&back, 0, &output, 0, 8);
+            list.Close().expect("close list");
+        }
+
+        // Once recorded, only descriptor slots own the buffer. They cannot
+        // be retired until the fence signals after this list has run.
+        {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            assert!(map.remove(&(cell as u64, 2 * WINDOW)).is_some());
+            assert!(map.remove(&(cell as u64 + WINDOW, WINDOW)).is_some());
+            super::LIVE_WINDOW_ALIASES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(full);
+        drop(unsized);
+        assert!(!heap.shows_none(0), "first descriptor retains the GPU backing");
+        assert!(!heap.shows_none(1), "unsized descriptor retains the GPU backing");
+
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .expect("fence");
+        unsafe {
+            host.queue().ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().expect("command list interface"))]);
+            host.queue().Signal(&fence, 1).expect("signal GPU");
+            let started = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "WARP fence timeout");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("readback mapping");
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 8);
+            assert_eq!(&bytes[..4], &va.to_le_bytes());
+            assert_eq!(&bytes[4..8], &vb.to_le_bytes());
+            back.Unmap(0, None);
+        }
+        heap.null_raw_at(0);
+        heap.null_raw_at(1);
+        heap.null_raw_uav_at(2);
     }
 
     /// Parallel CPU preparation writes to DISJOINT descriptor slots. Two
