@@ -6034,6 +6034,7 @@ mod window_tests {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             })
         }
@@ -6060,7 +6061,58 @@ mod window_tests {
         full.update(a, 4);
         full.update(b, 4);
 
-        let back = host.read_back_buffer(8).expect("WARP readback buffer");
+        // Unlike a raw CopyBufferRegion, this dispatch makes the GPU *read*
+        // both aliased CBVs through the same descriptor-table root signature.
+        // This catches a broken shader-visible descriptor offset even when
+        // simple resource-pointer readback happens to work.
+        const READ_TWO_CBV: &str = r#"
+#define RS "DescriptorTable(CBV(b0,numDescriptors=2)), UAV(u0)"
+cbuffer First : register(b0) { uint value_a; };
+cbuffer Second : register(b1) { uint value_b; };
+RWByteAddressBuffer output : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {
+    output.Store(0, value_a);
+    output.Store(4, value_b);
+}
+"#;
+        let shader = crate::host::compile(READ_TWO_CBV, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile both alias CBVs into a root-table compute shader");
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &shader) }
+            .expect("root signature for two aliased CBVs");
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
+                ..Default::default()
+            })
+        }
+        .expect("WARP pipeline reading both aliased constant buffers");
+        let mut output: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut output,
+            )
+        }
+        .expect("UAV output for aliased CBV shader");
+        let output = output.expect("WARP output buffer returned by CreateCommittedResource");
+        let back = host.read_back_buffer(16).expect("WARP readback buffer");
         let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
             .expect("WARP command allocator");
         let list: ID3D12GraphicsCommandList = unsafe {
@@ -6072,6 +6124,18 @@ mod window_tests {
         unsafe {
             list.CopyBufferRegion(&back, 0, &first.buffer, a as u64 - full.start, 4);
             list.CopyBufferRegion(&back, 4, &second.buffer, b as u64 - full.start, 4);
+            list.SetDescriptorHeaps(&[Some(descriptors.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootDescriptorTable(0, descriptors.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyBufferRegion(&back, 8, &output, 0, 8);
             list.Close().expect("close copy list");
             host.queue().ExecuteCommandLists(&[Some(commands)]);
             host.queue().Signal(&fence, 1).expect("signal WARP fence");
@@ -6082,9 +6146,11 @@ mod window_tests {
             }
             let mut mapped = std::ptr::null_mut();
             back.Map(0, None, Some(&mut mapped)).expect("map WARP readback");
-            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 8);
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 16);
             assert_eq!(&bytes[..4], &value_a.to_le_bytes());
-            assert_eq!(&bytes[4..], &value_b.to_le_bytes());
+            assert_eq!(&bytes[4..8], &value_b.to_le_bytes());
+            assert_eq!(&bytes[8..12], &value_a.to_le_bytes(), "shader must read the first aliased CBV");
+            assert_eq!(&bytes[12..16], &value_b.to_le_bytes(), "shader must read the second aliased CBV");
             back.Unmap(0, None);
         }
 

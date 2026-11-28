@@ -53,6 +53,11 @@ Those measurements do **not** isolate how much the patch can save.
    submit both source-offset GPU copies, wait for a fence, and check CPU
    readback values. Its 1-MiB and software-adapter settings live only in the
    isolated Windows CI test process, not in the usual host/game profile.
+   A further isolated extension compiles a two-CBV HLSL compute shader,
+   binds both alias descriptors in a shader-visible heap, dispatches on
+   WARP and verifies both resulting words through an explicit UAV barrier
+   and readback. This proves descriptor-table shader consumption, but does
+   not yet exercise multiple command lists or a real title shader.
 3. Build artifact is checksummed and only then offered for an actual GTX
    1080 Ti A/B experiment; compare two runs at a comparable frame/scene,
    avoid heavy Windows VirtualQuery scans in timed runs, and retain the
