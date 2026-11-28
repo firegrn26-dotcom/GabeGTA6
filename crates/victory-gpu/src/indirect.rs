@@ -2315,6 +2315,51 @@ void main() {
         check_gpu_generated_indirect_counts(&[(0, 0), (4, 6)]);
     }
 
+    /// Control group for the GPU-generated zero-count anomaly: the same
+    /// signature, count offset and worker are used, but both argument and
+    /// count buffers live in persistently mapped CPU-visible memory.
+    /// This separates WARP's basic ExecuteIndirect count semantics from
+    /// producer UAV visibility, state transitions and default heap reuse.
+    #[test]
+    fn warp_cpu_count_control_zero_one_three_and_over_max() {
+        let Some(mut warp) = WarpHarness::new() else {
+            assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "WARP control must run in CI");
+            return;
+        };
+        let (args, args_ptr, _) = warp.shared_buffer(64);
+        let (counts, count_ptr, _) = warp.shared_buffer(64);
+        let (_, hits_ptr, hits_gpu) = warp.shared_buffer(64);
+        let signature = warp.signature(2, 12);
+        // SAFETY: the two mapped allocations are at least 64 bytes each.
+        unsafe {
+            std::ptr::write_bytes(args_ptr, 0, 64);
+            let arg_words = args_ptr.cast::<u32>();
+            for (index, word) in [2u32, 1, 1, 1, 1, 1, 3, 1, 1].iter().copied().enumerate() {
+                arg_words.add(4 + index).write_volatile(word);
+            }
+            warp.list.ResourceBarrier(&[
+                transition(&args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                transition(&counts, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+            ]);
+        }
+        warp.submit_and_wait();
+        for (active, expected_hits) in [(0u32, 0u32), (1, 2), (3, 6), (4, 6)] {
+            // The previous GPU queue submission was fenced; CPU writes are
+            // complete before the next ExecuteIndirect command is enqueued.
+            unsafe {
+                count_ptr.cast::<u32>().add(4).write_volatile(active);
+                hits_ptr.cast::<u32>().write_volatile(0);
+                warp.list.SetComputeRootSignature(&warp.worker.root);
+                warp.list.SetPipelineState(&warp.worker.pso);
+                warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                warp.list.ExecuteIndirect(&signature, 3, &args, 16, Some(&counts), 16);
+            }
+            warp.submit_and_wait();
+            let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
+            assert_eq!(hits, expected_hits, "CPU countBuffer={active} max=3");
+        }
+    }
+
     /// WARP D3D12 execution test proving:
     /// (a) `countBuffer` with a small count (`3`) and `4,093` garbage tail slots
     ///     (`max = 4096`) does NOT blow `BUDGET` or zero valid dispatches in

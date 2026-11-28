@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control]
 
 permissions:
   contents: read
@@ -81,6 +81,13 @@ jobs:
         run: >-
           cargo test --locked -p victory-gpu --lib
           warp_gpu_produced_indirect_arguments_count_one_and_many
+          -- --nocapture --test-threads=1
+      - name: CP-02D CPU-count control group isolates WARP zero-count behavior
+        env:
+          VICTORY_D3D12_DEBUG: '1'
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          warp_cpu_count_control_zero_one_three_and_over_max
           -- --nocapture --test-threads=1
       - name: CP-02D root argument bounds and overflow regression
         run: >-
