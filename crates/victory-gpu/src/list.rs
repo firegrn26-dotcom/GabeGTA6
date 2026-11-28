@@ -1682,25 +1682,6 @@ mod state {
         Some(items(values, count))
     }
 
-    #[cfg(test)]
-    mod root_input_tests {
-        use super::root_words;
-
-        #[test]
-        fn root_constant_abi_rejects_giant_counts_before_constructing_slices() {
-            let input = [0x1234u32, 0x5678];
-            assert_eq!(root_words(63, 2, input.as_ptr(), 62), Some(input.as_slice()));
-            let invalid = std::ptr::dangling::<u32>();
-            assert!(root_words(64, 1, invalid, 0).is_none());
-            assert!(root_words(u32::MAX, 1, invalid, 0).is_none());
-            assert!(root_words(0, u32::MAX, invalid, 0).is_none());
-            assert!(root_words(0, 2, invalid, 63).is_none());
-            assert!(root_words(0, 1, invalid, u32::MAX).is_none());
-            assert!(root_words(0, 1, std::ptr::null(), 0).is_none());
-            assert_eq!(root_words(63, 0, std::ptr::null(), 64), Some(&[][..]));
-        }
-    }
-
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         with_state(this, |list, s| s.set_topology(list, topology));
     }
@@ -1891,6 +1872,25 @@ mod state {
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
+    }
+
+    #[cfg(test)]
+    mod root_input_tests {
+        use super::root_words;
+
+        #[test]
+        fn root_constant_abi_rejects_giant_counts_before_constructing_slices() {
+            let input = [0x1234u32, 0x5678];
+            assert_eq!(root_words(63, 2, input.as_ptr(), 62), Some(input.as_slice()));
+            let invalid = std::ptr::dangling::<u32>();
+            assert!(root_words(64, 1, invalid, 0).is_none());
+            assert!(root_words(u32::MAX, 1, invalid, 0).is_none());
+            assert!(root_words(0, u32::MAX, invalid, 0).is_none());
+            assert!(root_words(0, 2, invalid, 63).is_none());
+            assert!(root_words(0, 1, invalid, u32::MAX).is_none());
+            assert!(root_words(0, 1, std::ptr::null(), 0).is_none());
+            assert_eq!(root_words(63, 0, std::ptr::null(), 64), Some(&[][..]));
+        }
     }
 }
 
