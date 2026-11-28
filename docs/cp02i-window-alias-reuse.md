@@ -30,6 +30,9 @@ Those measurements do **not** isolate how much the patch can save.
 - `let_go_idle` counts internal alias references separately from in-flight
   command-list references; only unreferenced groups are eligible, and every
   alias key of a retired resource is removed atomically under the table lock.
+  A separate *live* alias count returns to zero when aliases are retired;
+  both idle sweeps and in-place invalidations then use the original low-CPU
+  path. Cumulative telemetry remains unchanged.
 - Invalidation of any part of an in-place title window removes all its
   alias names and retires that underlying resource only once.
 - `window_use`, `windows`, and `spans` count each underlying copy once,

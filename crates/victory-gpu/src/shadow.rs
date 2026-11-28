@@ -3082,7 +3082,7 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let mut eligible: Vec<(u64, Vec<(u64, u64)>, usize, u64)> = if WINDOW_ALIASES[0].load(Ordering::Relaxed) == 0 {
+        let mut eligible: Vec<(u64, Vec<(u64, u64)>, usize, u64)> = if LIVE_WINDOW_ALIASES.load(Ordering::Relaxed) == 0 {
             // The common 4-MiB profile has no aliases and keeps the old
             // lightweight scan, with no per-frame HashMap grouping.
             map.iter()
@@ -3128,6 +3128,7 @@ pub(crate) fn let_go_idle() {
                 }
             }
             if let Some(shadow) = first {
+                LIVE_WINDOW_ALIASES.fetch_sub(eligible[i].1.len().saturating_sub(1) as u64, Ordering::Relaxed);
                 gone.push(shadow);
             }
         }
@@ -5218,7 +5219,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = if WINDOW_ALIASES[0].load(Ordering::Relaxed) == 0 {
+        let keys: Vec<(u64, u64)> = if LIVE_WINDOW_ALIASES.load(Ordering::Relaxed) == 0 {
             // Unchanged fast path until a smaller name has actually been
             // made: avoid a full title-window scan for every invalidation.
             map.range((at.saturating_sub(WINDOW), 0)..(end, 0))
@@ -5238,7 +5239,21 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
                 .map(|(key, _)| *key)
                 .collect()
         };
-        gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        if LIVE_WINDOW_ALIASES.load(Ordering::Relaxed) == 0 {
+            gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        } else {
+            let mut removed_keys_per_copy = std::collections::HashMap::<usize, u64>::new();
+            for key in keys {
+                if let Some(shadow) = map.remove(&key) {
+                    *removed_keys_per_copy.entry(Arc::as_ptr(&shadow) as usize).or_default() += 1;
+                    gone.push(shadow);
+                }
+            }
+            let released_aliases = removed_keys_per_copy.values().map(|n| n.saturating_sub(1)).sum::<u64>();
+            if released_aliases > 0 {
+                LIVE_WINDOW_ALIASES.fetch_sub(released_aliases, Ordering::Relaxed);
+            }
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -5639,6 +5654,11 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 /// allocated as standalone windows. Cumulative, not resident-RAM savings.
 static WINDOW_ALIASES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Live extra map keys pointing at an already named copy. Unlike the
+/// cumulative telemetry, this returns to zero after the last alias is
+/// retired so the default low-CPU sweep path is restored.
+static LIVE_WINDOW_ALIASES: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_aliases() -> [u64; 2] {
     [WINDOW_ALIASES[0].load(Ordering::Relaxed), WINDOW_ALIASES[1].load(Ordering::Relaxed)]
@@ -5649,8 +5669,8 @@ pub(crate) fn window_aliases() -> [u64; 2] {
 /// that key again while refreshing the very same resource they bound.
 /// Never substitute a short window for an unsized root view, since the view
 /// can read to the end of its complete 4-MiB cell.
-fn named_covering_cell(address: u64, end: u64, named: (u64, u64), unsized: bool) -> Option<(u64, u64)> {
-    if unsized {
+fn named_covering_cell(address: u64, end: u64, named: (u64, u64), unsized_request: bool) -> Option<(u64, u64)> {
+    if unsized_request {
         return None;
     }
     let coarse = window_of(address, end, WINDOW);
@@ -5723,6 +5743,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         WINDOW_ALIASES[0].fetch_add(1, Ordering::Relaxed);
         WINDOW_ALIASES[1].fetch_add(len, Ordering::Relaxed);
+        LIVE_WINDOW_ALIASES.fetch_add(1, Ordering::Relaxed);
         return Some(shadow);
     }
     // In place, if asked for and the window's memory can be opened: the
