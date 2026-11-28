@@ -1010,13 +1010,17 @@ fn log_memory() {
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
+    let aliases = crate::shadow::window_aliases();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); host lists never \
-         reset since they were made: {}",
+         reset since they were made: {}; window names reusing a complete existing cell since the \
+         start: {}, {:.0} MB of separate window allocations avoided (estimate, not RAM resident)",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         lists[3],
+        aliases[0],
+        mb(aliases[1]),
     );
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
@@ -1034,6 +1038,7 @@ fn log_memory() {
             ("window pages copied", window[0]),
             ("window held by lists", window[4]),
             ("window without a length", window[6]),
+            ("sized window allocations avoided (cumulative estimate)", aliases[1]),
             ("texture host copies", census[1]),
             ("texture title-fill copies", census[5]),
             ("texture pool", pool[0] << 20),

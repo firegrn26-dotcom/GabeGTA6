@@ -2943,8 +2943,10 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
         loose
             .values()
+            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
             .map(|s| {
                 let low = s.asked[0].load(Ordering::Relaxed);
                 let high = s.asked[1].load(Ordering::Relaxed);
@@ -2967,7 +2969,13 @@ pub(crate) fn windows() -> [u64; 3] {
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let alias_counts = window_alias_keys(&loose);
+    let mut seen = std::collections::HashSet::new();
     for s in loose.values() {
+        let id = Arc::as_ptr(s) as usize;
+        if !seen.insert(id) {
+            continue;
+        }
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
@@ -2975,7 +2983,7 @@ pub(crate) fn window_use() -> [u64; 8] {
             out[1] += 1;
             out[2] += s.len;
         }
-        if Arc::strong_count(s) > 1 {
+        if Arc::strong_count(s) > alias_counts[&id].len() {
             out[3] += 1;
             out[4] += s.len;
         }
@@ -3074,28 +3082,56 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
-            })
-            .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
+        let mut eligible: Vec<(u64, Vec<(u64, u64)>, usize, u64)> = if WINDOW_ALIASES[0].load(Ordering::Relaxed) == 0 {
+            // The common 4-MiB profile has no aliases and keeps the old
+            // lightweight scan, with no per-frame HashMap grouping.
+            map.iter()
+                .filter(|(_, s)| {
+                    Arc::strong_count(s) == 1
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1
+                })
+                .map(|(&key, s)| (s.used.load(Ordering::Relaxed), vec![key], Arc::as_ptr(s) as usize, s.len))
+                .collect()
+        } else {
+            window_alias_keys(&map)
+                .into_iter()
+                .filter_map(|(id, keys)| {
+                    let s = map.get(&keys[0])?;
+                    (Arc::strong_count(s) == keys.len()
+                        && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                        && crate::host::references(&s.buffer) == 1)
+                        .then(|| (s.used.load(Ordering::Relaxed), keys, id, s.len))
+                })
+                .collect()
+        };
+        eligible.sort_unstable_by_key(|(used, keys, _, _)| (*used, keys[0]));
         let victims = if keep == u64::MAX {
             (0..eligible.len()).collect()
         } else {
             let entries: Vec<(u64, u64, usize)> = eligible
                 .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
+                .map(|(used, _, id, len)| (*used, *len, *id))
                 .collect();
             window_victims(&entries, keep)
         };
-        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+        let mut gone = Vec::new();
+        for i in victims {
+            let mut first = None;
+            // Remove *all* names while holding the same lock. A descriptor
+            // cannot retain one alias to a retired copy after its siblings
+            // have been swept.
+            for key in &eligible[i].1 {
+                let removed = map.remove(key);
+                if first.is_none() {
+                    first = removed;
+                }
+            }
+            if let Some(shadow) = first {
+                gone.push(shadow);
+            }
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5182,11 +5218,26 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
-            .map(|(key, _)| *key)
-            .collect();
+        let keys: Vec<(u64, u64)> = if WINDOW_ALIASES[0].load(Ordering::Relaxed) == 0 {
+            // Unchanged fast path until a smaller name has actually been
+            // made: avoid a full title-window scan for every invalidation.
+            map.range((at.saturating_sub(WINDOW), 0)..(end, 0))
+                .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+                .map(|(key, _)| *key)
+                .collect()
+        } else {
+            // Test the underlying copy's *full* span, not an alias key's
+            // smaller span. Invalidate every name of an affected copy.
+            let stale: std::collections::HashSet<usize> = map
+                .values()
+                .filter(|s| s.place.is_some() && s.start < end && s.start.saturating_add(s.len) > at)
+                .map(|s| Arc::as_ptr(s) as usize)
+                .collect();
+            map.iter()
+                .filter(|(_, s)| stale.contains(&(Arc::as_ptr(s) as usize)))
+                .map(|(key, _)| *key)
+                .collect()
+        };
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
@@ -5198,6 +5249,10 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             }
         }
     }
+    // A placed window may have several descriptor names, but one resource
+    // must be retired only once after all of its names have been removed.
+    let mut seen = std::collections::HashSet::new();
+    gone.retain(|s| seen.insert(Arc::as_ptr(s) as usize));
     let n = gone.len() as u64;
     for shadow in gone {
         crate::host::retire(shadow);
@@ -5211,7 +5266,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
 pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let mut spans: Vec<(u64, u64, bool)> = buffers_read().iter().map(|(key, entry)| (key.0, entry.end - key.0, false)).collect();
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
+    let mut seen = std::collections::HashSet::new();
+    spans.extend(
+        loose
+            .values()
+            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+            .map(|s| (s.start, s.len, true)),
+    );
     spans
 }
 
@@ -5574,6 +5635,39 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Sized names reusing an earlier full cell, and bytes they would have
+/// allocated as standalone windows. Cumulative, not resident-RAM savings.
+static WINDOW_ALIASES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_aliases() -> [u64; 2] {
+    [WINDOW_ALIASES[0].load(Ordering::Relaxed), WINDOW_ALIASES[1].load(Ordering::Relaxed)]
+}
+
+/// A smaller named window may share an already-existing complete cell.
+/// We must keep a stable mapping under its own key: descriptor slots name
+/// that key again while refreshing the very same resource they bound.
+/// Never substitute a short window for an unsized root view, since the view
+/// can read to the end of its complete 4-MiB cell.
+fn named_covering_cell(address: u64, end: u64, named: (u64, u64), unsized: bool) -> Option<(u64, u64)> {
+    if unsized {
+        return None;
+    }
+    let coarse = window_of(address, end, WINDOW);
+    (coarse != named).then_some(coarse)
+}
+
+/// One live copy can stand under its original key and several smaller
+/// descriptor names. Account for the map's Arc references by identity,
+/// rather than mistaking an alias for an in-flight list reference.
+fn window_alias_keys<T>(map: &BTreeMap<(u64, u64), Arc<T>>) -> std::collections::HashMap<usize, Vec<(u64, u64)>> {
+    let mut groups: std::collections::HashMap<usize, Vec<(u64, u64)>> = std::collections::HashMap::new();
+    for (&key, value) in map {
+        groups.entry(Arc::as_ptr(value) as usize).or_default().push(key);
+    }
+    groups
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5618,6 +5712,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
+    }
+    if !any && fine() && let Some(coarse) = named_covering_cell(address, end, (start, len), unsized_ask)
+        && let Some(shadow) = map.get(&coarse).cloned()
+    {
+        // The smaller name is permanently bound to the original complete
+        // cell. Its descriptor's GPU offset is taken from `shadow.start`,
+        // and later updates use this exact Arc even if more windows appear.
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        WINDOW_ALIASES[0].fetch_add(1, Ordering::Relaxed);
+        WINDOW_ALIASES[1].fetch_add(len, Ordering::Relaxed);
+        return Some(shadow);
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
@@ -5811,9 +5917,57 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, named_covering_cell,
+        resolve_card_limits, tail_of, window_alias_keys, window_of, window_victims,
     };
+    use std::{collections::BTreeMap, sync::Arc};
+
+    #[test]
+    fn a_sized_window_can_share_an_existing_complete_cell_not_an_unsized_view() {
+        const M: u64 = 1 << 20;
+        let cell = 0xd_1200_0000u64;
+        let address = cell + M + 0x1000;
+        let end = address + 0x2000;
+        let named = window_of(address, end, M);
+        let coarse = window_of(address, end, WINDOW);
+        assert_eq!(named, (cell + M, M));
+        assert_eq!(coarse, (cell, WINDOW));
+        assert_eq!(named_covering_cell(address, end, named, false), Some(coarse));
+        assert_eq!(named_covering_cell(address, end, named, true), None);
+        assert_eq!(named_covering_cell(address, end, coarse, false), None);
+        // The 4 MiB key must also cover a sized request that straddles a
+        // cell boundary: both spans then grow together.
+        let address = cell + WINDOW - 0x2000;
+        let end = address + 0x6000;
+        let named = window_of(address, end, M);
+        assert_eq!(named_covering_cell(address, end, named, false), Some((cell, 2 * WINDOW)));
+    }
+
+    #[test]
+    fn window_aliases_share_one_copy_and_only_release_without_external_refs() {
+        const M: u64 = 1 << 20;
+        let cell = 0xd_1200_0000u64;
+        let named = (cell + M, M);
+        let coarse = (cell, WINDOW);
+        let copy = Arc::new(());
+        let mut map = BTreeMap::new();
+        map.insert(coarse, copy.clone());
+        map.insert(named, copy.clone());
+        drop(copy);
+        assert!(Arc::ptr_eq(&map[&coarse], &map[&named]));
+        let groups = window_alias_keys(&map);
+        let keys = &groups[&(Arc::as_ptr(&map[&coarse]) as usize)];
+        assert_eq!(keys.len(), 2);
+        assert_eq!(Arc::strong_count(&map[&coarse]), keys.len());
+        let gpu_list = map[&named].clone();
+        assert!(Arc::strong_count(&map[&coarse]) > keys.len());
+        drop(gpu_list);
+        assert_eq!(Arc::strong_count(&map[&coarse]), keys.len());
+        for key in keys {
+            map.remove(key);
+        }
+        assert!(map.is_empty());
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {

@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory, diag-cp02i-vram-placement-probe]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory, diag-cp02i-vram-placement-probe, diag-cp02i-window-alias-reuse]
 
 permissions:
   contents: read
@@ -50,6 +50,14 @@ jobs:
       - name: CP-02I GPU_UPLOAD feature report fails closed
         run: >-
           cargo test --locked -p victory-gpu --lib cpu_mapped_vram_report_fails_closed
+          -- --nocapture --test-threads=1
+      - name: CP-02I sized window aliases never weaken unsized views
+        run: >-
+          cargo test --locked -p victory-gpu --lib a_sized_window_can_share_an_existing_complete_cell_not_an_unsized_view
+          -- --nocapture --test-threads=1
+      - name: CP-02I window alias lifetime and external GPU references
+        run: >-
+          cargo test --locked -p victory-gpu --lib window_aliases_share_one_copy_and_only_release_without_external_refs
           -- --nocapture --test-threads=1
       - name: CP-02D aggregate compute descriptor budget (must run)
         run: >-
