@@ -2222,6 +2222,8 @@ void main() {
         let (_, hits_ptr, hits_gpu) = warp.shared_buffer(64);
         let (args_copy, args_ptr, _) = warp.shared_buffer(64);
         let (count_copy, count_ptr, _) = warp.shared_buffer(64);
+        let (producer_args_copy, producer_args_ptr, _) = warp.shared_buffer(64);
+        let (producer_count_copy, producer_count_ptr, _) = warp.shared_buffer(64);
         let sig = warp.signature(2, 12);
 
         for &(active, expected_hits) in cases {
@@ -2267,6 +2269,33 @@ void main() {
             // producer/consumer ordering: a completed GPU fence guarantees
             // both generated UAVs are visible to the subsequent ExecuteIndirect.
             warp.submit_and_wait();
+
+            // Forensics: read the GPU producer's records *before* running
+            // ExecuteIndirect. If the earlier count=1 failure (2 became 4)
+            // repeats, this proves whether the producer or the consumer
+            // modifies the argument buffer. These tests remain opt-in.
+            unsafe {
+                warp.list.ResourceBarrier(&[
+                    transition(&args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&counts, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                warp.list.CopyBufferRegion(&producer_args_copy, 0, &args, 16, 36);
+                warp.list.CopyBufferRegion(&producer_count_copy, 0, &counts, 16, 4);
+                warp.list.ResourceBarrier(&[
+                    transition(&args, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                    transition(&counts, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                ]);
+            }
+            warp.submit_and_wait();
+            let (producer_count, producer_records) = unsafe {
+                (
+                    producer_count_ptr.cast::<u32>().read_volatile(),
+                    std::slice::from_raw_parts(producer_args_ptr.cast::<u32>(), 9).to_vec(),
+                )
+            };
+            eprintln!("GPU indirect forensic active={active}: before ExecuteIndirect count={producer_count} records={producer_records:?}");
+            assert_eq!(producer_count, active, "producer before ExecuteIndirect count={active}");
+            assert_eq!(producer_records, [2, 1, 1, 1, 1, 1, 3, 1, 1], "producer before ExecuteIndirect count={active}");
 
             // SAFETY: the producer submission completed, the two UAVs are
             // in INDIRECT_ARGUMENT state, and the worker owns its root args.
