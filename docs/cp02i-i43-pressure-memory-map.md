@@ -46,6 +46,11 @@ uses other, partially overlapping accounting methods.
 This branch changes **no** game or graphics behavior, GPU resource
 retirement, memory copy rules, residency limits, title heaps, cache or save
 paths. The default stays unchanged and the **2-GiB watchdog stays enabled**.
+Only this diagnostic profile polls it every **1 s** instead of **3 s**:
+the I4.2 reference fell from 2.10 GiB free at 40 s to 0.50 GiB at 43 s,
+so waiting three seconds between probes allowed dangerous overshoot. Faster
+polling reduces, but cannot eliminate, the risk of Windows stalling before
+the watchdog runs. Other launch profiles still use their 3-s cadence.
 The risky I4.2-L500 watchdog override is deliberately **not included** in
 this branch.
 
@@ -54,8 +59,9 @@ this branch.
 - Pure Windows unit test checks trigger disabled by default, disabled after
   one use, and the exact free-RAM/private-byte cutoff inclusive bounds.
 - Windows PowerShell 5.1 `-SelfTest` proves the opt-in is isolated from
-  I4.2 and preserves 2 GiB free, Safe, 2048-MiB CPU window budget and
-  normal diagnostics cadence; other memory experiments are rejected.
+  I4.2 and preserves 2 GiB free, Safe, 2048-MiB CPU window budget, 1-s
+  watchdog polling (3 s for other profiles), and normal *detailed map*
+  cadence; other memory experiments are rejected.
 - Clippy (default, diagnostics), workspace tests, existing WARP GPU alias/
   descriptor/fence/readback tests all pass.
 - A separate `GabeGTA6-I43-windows.zip` is packaged on CI success; no

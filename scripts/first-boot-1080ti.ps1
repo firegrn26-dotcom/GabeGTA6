@@ -64,6 +64,7 @@ function New-Cp02eLaunchOptions {
         MaxSeconds = $Seconds
         LogDir = $DiagnosticsDir
         MinFreeGB = 2
+        GuardPollSeconds = $(if ($Pressure) { 1 } else { 3 })
         More = @{
             VICTORY_CARD_BUFFERS_MB = '1536'
             VICTORY_CARD_WINDOWS_MB = '768'
@@ -200,6 +201,7 @@ if ($SelfTest) {
     }
     if ($pressureOptions.More.VICTORY_I43_PRESSURE_MAP -ne '1' -or
         $pressureOptions.MinFreeGB -ne 2 -or $pressureOptions.MaxSeconds -ne 90 -or
+        $pressureOptions.GuardPollSeconds -ne 1 -or
         -not $pressureOptions.ContainsKey('Safe') -or
         $pressureOptions.More.VICTORY_WINDOW_BUDGET_MB -ne '2048' -or
         $pressureOptions.More.VICTORY_MEMORY_CATEGORIES -ne '1' -or
@@ -208,6 +210,7 @@ if ($SelfTest) {
         $pressureOptions.More.ContainsKey('VICTORY_I4_EARLY_PRESSURE') -or
         $pressureOptions.More.ContainsKey('VICTORY_I41_COVERING_WINDOWS') -or
         $ownerOptions.More.ContainsKey('VICTORY_I43_PRESSURE_MAP') -or
+        $ownerOptions.GuardPollSeconds -ne 3 -or $safeOptions.GuardPollSeconds -ne 3 -or
         $censusOptions.More.ContainsKey('VICTORY_I43_PRESSURE_MAP')) {
         throw 'CP-02I I4.3 must add only one opt-in pressure map with the 2-GiB guard preserved.'
     }
@@ -268,6 +271,7 @@ $metadata = @(
     "I4.1 covering-window reuse: $([bool]$CoveringWindows)",
     "I4.2 non-mutating window-owner census: $([bool]$OwnerCensus)",
     "I4.3 pressure-triggered VirtualQuery census: $([bool]$PressureMap)",
+    "Free-RAM watchdog poll interval (seconds): $(if ($PressureMap) { 1 } else { 3 })",
     "GPU cache: $env:VICTORY_CACHE_DIR",
     "Save data: $env:VICTORY_DATA_DIR",
     "Logs: $LogDir"
@@ -337,7 +341,7 @@ if ($OwnerCensus) {
     Write-Warning 'CP-02I I4.2: measuring COM/Arc owner groups and submission counters; no GPU resources will be freed.'
 }
 if ($PressureMap) {
-    Write-Warning 'CP-02I I4.3: one extra, potentially blocking memory-map walk at <=6 GiB free RAM and >=10 GiB private bytes; no memory will be reclaimed.'
+    Write-Warning 'CP-02I I4.3: one extra, potentially blocking memory-map walk at <=6 GiB free RAM and >=10 GiB private bytes; no memory will be reclaimed. The 2-GiB RAM watchdog polls every 1 second.'
 }
 $mode = if ($WindowGrid1M) { 'Performance + CP-02H 1-MiB sized windows' } elseif ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
 if ($WindowBudgetMB -gt 0) { $mode += " + I3 CPU window budget $WindowBudgetMB MiB" }

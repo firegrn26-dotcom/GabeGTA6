@@ -41,7 +41,10 @@ param(
     # Only when supplied: first-boot watchdog, file logs and memory sampling.
     [ValidateRange(0, 1800)][int]$MaxSeconds = 0,
     [string]$LogDir = '',
-    [ValidateRange(1, 16)][double]$MinFreeGB = 2
+    [ValidateRange(1, 16)][double]$MinFreeGB = 2,
+    # The opt-in I4.3 pressure-census profile needs a faster OS memory guard.
+    # The default 3-second sample remains unchanged for other launches.
+    [ValidateSet(1, 3)][int]$GuardPollSeconds = 3
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -173,7 +176,7 @@ $previousCpuSeconds = 0.0
 $previousElapsed = 0.0
 try {
     while (-not $process.HasExited) {
-        Start-Sleep -Seconds 3
+        Start-Sleep -Seconds $GuardPollSeconds
         $process.Refresh()
         if ($process.HasExited) { break }
         $elapsed = ((Get-Date) - $started).TotalSeconds
