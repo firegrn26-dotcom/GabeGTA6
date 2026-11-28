@@ -1,0 +1,169 @@
+# CP-02I I4.7: one ordinary PowerShell command starts the bounded game test.
+# Optional -Wpr elevates ONLY the heap recorder using Windows UAC, waits for
+# its ready marker, then runs the title in this non-admin PowerShell.
+# No persistent policy changes, unattended UAC bypasses, services or tasks.
+param(
+    [switch]$SelfTest,
+    [string]$GameExe,
+    [switch]$Wpr,
+    [ValidateRange(30, 90)][int]$MaxSeconds = 90,
+    [string]$LogDir = ''
+)
+$ErrorActionPreference = 'Stop'
+$bundle = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$firstBoot = Join-Path $PSScriptRoot 'first-boot-1080ti.ps1'
+$wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
+$hostExe = Join-Path $bundle 'target\diag\victory.exe'
+
+if ($SelfTest) {
+    if ($Wpr -or $GameExe) { throw 'I4.7 SelfTest must not request a game or WPR.' }
+    foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
+        if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
+        $tokens = $null
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+        if ($errors.Count -ne 0) { throw "PowerShell syntax errors in ${script}: $($errors | Out-String)" }
+    }
+    Write-Host 'CP-02I I4.7 PS5.1 self-test PASS (no game, WPR, UAC or IFEO changes)'
+    return
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object -TypeName Security.Principal.WindowsPrincipal -ArgumentList $identity
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'I4.7 must start from an ordinary, NON-ADMIN PowerShell. It elevates only the WPR recorder when requested.'
+}
+if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf)) {
+    throw "Missing diagnostic host: $hostExe. Unpack the complete I4.7 Windows ZIP."
+}
+if (-not $GameExe -or -not (Test-Path -LiteralPath $GameExe -PathType Leaf)) {
+    throw 'Specify -GameExe with the path to your own local game executable.'
+}
+$GameExe = (Resolve-Path -LiteralPath $GameExe).Path
+if (-not $LogDir) {
+    $LogDir = Join-Path $bundle ('logs\I47-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+}
+if ($Wpr -and (Test-Path -LiteralPath (Join-Path $LogDir 'wpr-heap'))) {
+    throw "This WPR trace directory already exists. Use a fresh -LogDir: $LogDir"
+}
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+$LogDir = (Resolve-Path -LiteralPath $LogDir).Path
+$gameLogs = Join-Path $LogDir 'game'
+New-Item -ItemType Directory -Path $gameLogs -Force | Out-Null
+$traceDir = Join-Path $LogDir 'wpr-heap'
+$readyMarker = Join-Path $traceDir 'I47-recorder-ready.txt'
+$errorMarker = Join-Path $traceDir 'I47-recorder-error.txt'
+$stopMarker = Join-Path $traceDir 'I47-recorder-stop.txt'
+$traceSummary = Join-Path $traceDir 'I45-trace-summary.txt'
+$recorder = $null
+$transcriptActive = $false
+
+try {
+    try {
+        Start-Transcript -LiteralPath (Join-Path $LogDir 'I47-console.log') -ErrorAction Stop | Out-Null
+        $transcriptActive = $true
+    } catch {
+        Write-Warning "Console transcript unavailable: $($_.Exception.Message). Normal game logs will still be collected."
+    }
+
+    Write-Host "I4.7 bounded diagnostic: game only in this NON-ADMIN console; host $hostExe"
+    Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
+    Write-Host "Logs: $LogDir"
+
+    $launch = @{
+        GameExe = $GameExe
+        WindowBudgetMB = 2048
+        MemoryDiagnostics = $true
+        OwnerCensus = $true
+        MaxSeconds = $MaxSeconds
+        LogDir = $gameLogs
+    }
+
+    if ($Wpr) {
+        if (-not (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {
+            throw 'WPR is not installed. Install Windows Performance Toolkit or run without -Wpr.'
+        }
+        $freeGB = [double](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory * 1KB / 1GB
+        if ($freeGB -lt 16) {
+            throw "Automatic WPR capture requires at least 16 GiB free at start; available $([math]::Round($freeGB, 2)) GiB. Close background apps."
+        }
+        # Complete GPU/file preflight before recording. No game launches here.
+        & $firstBoot @launch
+
+        # The non-admin user creates this empty trace folder so it remains
+        # writable for stop coordination after the recorder elevates.
+        New-Item -ItemType Directory -Path $traceDir -ErrorAction Stop | Out-Null
+        if ($wprScript.Contains('"') -or $traceDir.Contains('"')) {
+            throw 'Paths containing a quotation mark cannot be forwarded to UAC safely.'
+        }
+        $recorderArguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Record -Orchestrated -MaxSeconds 120 -TraceDir "{1}"' -f $wprScript, $traceDir
+        Write-Host 'Requesting Administrator approval for the WPR recorder ONLY; the game will remain non-admin.' -ForegroundColor Yellow
+        $recorder = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') `
+            -ArgumentList $recorderArguments -Verb RunAs -PassThru -ErrorAction Stop
+
+        $ready = $false
+        for ($i = 0; $i -lt 120; $i++) {
+            if (Test-Path -LiteralPath $errorMarker) {
+                throw "WPR recorder failed before start: $(Get-Content -LiteralPath $errorMarker -Raw)"
+            }
+            $recorder.Refresh()
+            if ($recorder.HasExited) {
+                throw "Elevated WPR recorder exited before readiness (code $($recorder.ExitCode)). No game was started."
+            }
+            if (Test-Path -LiteralPath $readyMarker) {
+                $ready = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $ready) {
+            throw 'WPR did not signal readiness within 60 s. The game was NOT started.'
+        }
+        Write-Host 'WPR is now recording. Starting the game automatically in this NON-ADMIN console.' -ForegroundColor Green
+        $launch.WprTraceGuard = $true
+    }
+
+    $launch.Run = $true
+    & $firstBoot @launch
+} finally {
+    if ($null -ne $recorder) {
+        try {
+            if (Test-Path -LiteralPath $traceDir) {
+                'I4.7 controller finished the game phase.' | Set-Content -LiteralPath $stopMarker -Encoding Ascii
+            }
+            $recorder.Refresh()
+            if (-not $recorder.HasExited) {
+                Write-Host 'Waiting for the elevated recorder to disable IFEO and save the ETL...'
+                if (-not $recorder.WaitForExit(120000)) {
+                    Write-Warning 'WPR has not exited after 120 seconds. Inspect its elevated window and IFEO status; do not start another trace.'
+                }
+            }
+            if (Test-Path -LiteralPath $traceSummary) {
+                Get-Content -LiteralPath $traceSummary | ForEach-Object { Write-Host $_ }
+            } elseif (Test-Path -LiteralPath $errorMarker) {
+                Write-Warning "WPR recorder error: $(Get-Content -LiteralPath $errorMarker -Raw)"
+            } else {
+                Write-Warning 'No WPR summary yet. If recording was interrupted, use the existing elevated -Cleanup procedure.'
+            }
+        } catch {
+            Write-Warning "Recorder coordination failed: $($_.Exception.Message). Inspect WPR and IFEO before retrying."
+        }
+    }
+    if ($transcriptActive) {
+        try { Stop-Transcript | Out-Null } catch { Write-Warning "Cannot close console transcript: $($_.Exception.Message)" }
+    }
+    # The user only uploads this small bundle, never the multi-GB private ETL.
+    # Package after closing the transcript so PowerShell 5.1 can read it.
+    try {
+        $shareFiles = @($gameLogs)
+        $consoleLog = Join-Path $LogDir 'I47-console.log'
+        if (Test-Path -LiteralPath $consoleLog -PathType Leaf) { $shareFiles += $consoleLog }
+        if (Test-Path -LiteralPath $traceSummary -PathType Leaf) { $shareFiles += $traceSummary }
+        $shareZip = Join-Path $LogDir 'I47-shareable-logs.zip'
+        Compress-Archive -LiteralPath $shareFiles -DestinationPath $shareZip -Force -ErrorAction Stop
+        Write-Host "Small logs ZIP (safe from raw ETL/game assets): $shareZip" -ForegroundColor Green
+    } catch {
+        Write-Warning "Could not package small logs ZIP: $($_.Exception.Message). Original logs remain in $LogDir."
+    }
+}
+Write-Host "I4.7 finished. Retain diagnostic logs under $LogDir. Do not upload the raw ETL or game assets."

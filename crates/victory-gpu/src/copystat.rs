@@ -381,6 +381,13 @@ fn category_text(fields: &[(&str, u64)]) -> String {
     out
 }
 
+/// LISTS[2] stores a signed delta in wrapping u64 arithmetic. Its value can
+/// be negative when other threads release memory while a list is created;
+/// interpreting that bit-pattern as an unsigned byte count yields exabytes.
+fn signed_list_growth_mb(wrapped_bytes: u64) -> f64 {
+    wrapped_bytes as i64 as f64 / (1 << 20) as f64
+}
+
 /// The class of [`OWN`] a block of `size` bytes counts in.
 fn block_class(size: usize) -> usize {
     match size {
@@ -511,7 +518,7 @@ mod command_tests {
 
 #[cfg(test)]
 mod own_tests {
-    use super::{block_class, category_text, owned};
+    use super::{block_class, category_text, owned, signed_list_growth_mb};
     use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
@@ -522,6 +529,13 @@ mod own_tests {
             "first 1 MB, zero 0 MB, last 5 MB"
         );
         assert_eq!(fields[0].0, "first");
+    }
+
+    #[test]
+    fn signed_list_growth_does_not_report_wrapped_negative_as_exabytes() {
+        let wrapped_negative = 0u64.wrapping_sub(5 << 20);
+        assert_eq!(format!("{:.0}", signed_list_growth_mb(wrapped_negative)), "-5");
+        assert_eq!(format!("{:.0}", signed_list_growth_mb(9 << 20)), "9");
     }
 
     #[test]
@@ -1151,7 +1165,7 @@ fn log_memory() {
         views[5],
         lists[0],
         lists[1],
-        lists[2] as i64 as f64 / (1 << 20) as f64,
+        signed_list_growth_mb(lists[2]),
         mb(census[7]),
         mb(census[8]),
         mb(census[9]),
@@ -1184,7 +1198,6 @@ fn log_memory() {
             ("list scratch live", alive[2]),
             ("list scratch spare", alive[4]),
             ("list other uploads", alive[7]),
-            ("private growth making lists", lists[2]),
             ("title window copies", copies[1]),
             ("window pages copied", window[0]),
             ("window held by lists", window[4]),
@@ -1205,8 +1218,9 @@ fn log_memory() {
             ("made card buffers so far", made[5]),
         ];
         tracing::info!(
-            "memory by category (VICTORY_MEMORY_CATEGORIES=1, approximate and overlapping, not a sum): {}",
-            category_text(fields)
+            "memory by category (VICTORY_MEMORY_CATEGORIES=1, approximate and overlapping, not a sum): {}, private growth making lists {:.0} MB",
+            category_text(fields),
+            signed_list_growth_mb(lists[2]),
         );
     }
     if window_owners() {

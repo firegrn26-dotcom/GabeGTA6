@@ -9,6 +9,8 @@ param(
     [switch]$SelfTest,
     [switch]$Record,
     [switch]$Cleanup,
+    # Only for I4.7 non-admin controller; uses two marker files in TraceDir.
+    [switch]$Orchestrated,
     [ValidateRange(45, 120)][int]$MaxSeconds = 75,
     [string]$TraceDir = ''
 )
@@ -16,6 +18,17 @@ $ErrorActionPreference = 'Stop'
 $bundle = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $firstBoot = Join-Path $PSScriptRoot 'first-boot-1080ti.ps1'
 $victory = Join-Path $bundle 'target\diag\victory.exe'
+
+# If orchestration fails before the ready marker, notify the regular-user
+# controller without requiring it to inspect a disappearing elevated window.
+trap {
+    if ($Orchestrated -and $TraceDir -and (Test-Path -LiteralPath $TraceDir -PathType Container)) {
+        try {
+            $_.Exception.Message | Set-Content -LiteralPath (Join-Path $TraceDir 'I47-recorder-error.txt') -Encoding UTF8
+        } catch { }
+    }
+    break
+}
 
 function Test-I45ActiveTraceFlags {
     param([object]$Existing)
@@ -32,7 +45,7 @@ if ($SelfTest) {
         $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
         if ($errors.Count -ne 0) { throw "PowerShell parse errors in ${path}: $($errors | Out-String)" }
     }
-    if ($Record -or $Cleanup) { throw 'SelfTest cannot be combined with changes to WPR or IFEO.' }
+    if ($Record -or $Cleanup -or $Orchestrated) { throw 'SelfTest cannot be combined with changes to WPR or IFEO.' }
     if ((Test-I45ActiveTraceFlags $null) -or
         (Test-I45ActiveTraceFlags ([pscustomobject]@{ TracingFlags = 0 })) -or
         -not (Test-I45ActiveTraceFlags ([pscustomobject]@{ TracingFlags = 1 }))) {
@@ -44,6 +57,9 @@ if ($SelfTest) {
 
 if ($Record -eq $Cleanup) {
     throw 'Choose exactly one action: -Record or -Cleanup; neither is automatic.'
+}
+if ($Orchestrated -and -not $Record) {
+    throw '-Orchestrated only applies to -Record; use the non-admin I4.7 controller.'
 }
 
 # WPR HeapTracingConfig modifies HKLM IFEO; do not proceed without an
@@ -86,7 +102,9 @@ if (-not $TraceDir) {
     $TraceDir = Join-Path $bundle ('logs\I45-heaptrace-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 }
 if (Test-Path -LiteralPath $TraceDir) {
-    throw "Trace directory already exists. Specify an unused -TraceDir: $TraceDir"
+    if (-not $Orchestrated -or @(Get-ChildItem -LiteralPath $TraceDir -Force -ErrorAction Stop).Count -ne 0) {
+        throw "Trace directory must be new, or empty when orchestrated: $TraceDir"
+    }
 }
 
 $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
@@ -105,6 +123,8 @@ $null = New-Item -ItemType Directory -Path $TraceDir -Force
 $TraceDir = (Resolve-Path -LiteralPath $TraceDir).Path
 $trace = Join-Path $TraceDir 'I45-heap-allocation-stacks.etl'
 $summary = Join-Path $TraceDir 'I45-trace-summary.txt'
+$readyMarker = Join-Path $TraceDir 'I47-recorder-ready.txt'
+$stopMarker = Join-Path $TraceDir 'I47-recorder-stop.txt'
 $configured = $false
 $recording = $false
 $seenGame = $false
@@ -128,11 +148,21 @@ try {
     $recording = $true
     $started = [DateTime]::UtcNow
 
+    if ($Orchestrated) {
+        # Publish readiness only after WPR actually starts. The regular user
+        # owns the empty TraceDir, so the controller can request cleanup.
+        "recording; host=$victory" | Set-Content -LiteralPath $readyMarker -Encoding Ascii
+    }
+
     Write-Host 'I4.5 WPR Heap is RECORDING. Start the game NOW in your separate NON-ADMIN PowerShell.' -ForegroundColor Yellow
     Write-Host "Maximum recording $MaxSeconds s. Recorder does NOT launch the game. Trace: $trace"
     Write-Host 'The game command MUST include -WprTraceGuard (500 MiB game guard); this recorder stops tracing if free RAM is below 6 GiB.'
 
     for ($sec = 0; $sec -lt $MaxSeconds; $sec++) {
+        if ($Orchestrated -and (Test-Path -LiteralPath $stopMarker)) {
+            $reason = 'I4.7 non-admin controller requested trace stop'
+            break
+        }
         Start-Sleep -Seconds 1
         $games = @(Get-Process -Name victory -ErrorAction SilentlyContinue | Where-Object {
             try { [String]::Equals($_.Path, $victory, [StringComparison]::OrdinalIgnoreCase) }
@@ -162,6 +192,11 @@ try {
     }
 } finally {
     $recordEnd = [DateTime]::UtcNow
+    # A ready marker must mean that tracing is active, never merely that
+    # WPR once started. Retire it before stopping or merging the ETL.
+    if ($Orchestrated -and (Test-Path -LiteralPath $readyMarker)) {
+        Remove-Item -LiteralPath $readyMarker -ErrorAction SilentlyContinue
+    }
     # Disable persistent IFEO *before* the potentially long ETL merge.
     if ($configured) {
         try {

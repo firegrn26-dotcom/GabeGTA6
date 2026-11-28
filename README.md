@@ -24,6 +24,14 @@ per second. This is **not a safe OS reserve**; Windows can freeze before
 the guard fires. The ordinary, unbounded launcher defaults are unchanged.
 See [I4.5 real results and I4.6 protocol](docs/cp02i-i46-real-i45-heaptrace-500mib-guard.md).
 
+**I4.7 one-command diagnostics:** For the GTX 1080 Ti, the new
+`scripts/i47-one-command-1080ti.ps1 -GameExe <local-path>` launches the
+same bounded 500-MiB test and packages small logs automatically. Optional
+`-Wpr` requests a Windows UAC prompt to elevate **only** the heap
+recorder, waits for readiness, and keeps the title **non-admin**.
+Read [I4.7 setup and I4.6 real measurements](docs/cp02i-i47-i46-real-results-and-single-command.md)
+before using the elevated recorder.
+
 **Este repositório não tem nenhum arquivo, código ou asset do jogo.** Você
 precisa da sua própria cópia, tirada do seu Xbox. O projeto não tem ligação com
 a desenvolvedora nem com a distribuidora do jogo.
