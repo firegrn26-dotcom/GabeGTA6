@@ -691,6 +691,12 @@ void main() {
             let turn = warp_turn();
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
+                if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
+                    let mut debug: Option<ID3D12Debug> = None;
+                    D3D12GetDebugInterface(&mut debug)
+                        .expect("CI requested the D3D12 debug layer, but it is unavailable");
+                    debug.expect("D3D12 debug interface is absent").EnableDebugLayer();
+                }
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
                 let adapter: IDXGIAdapter = if software {
@@ -776,6 +782,43 @@ void main() {
                 buffer.Map(0, None, Some(&mut data)).unwrap();
                 let gpu = buffer.GetGPUVirtualAddress();
                 (buffer, data.cast(), gpu)
+            }
+        }
+
+        /// CPU-to-GPU coherent UPLOAD memory for indirect argument/control
+        /// inputs. Unlike CUSTOM L0 WRITE_BACK, it is designed for repeated
+        /// CPU writes which the subsequent GPU queue submission must see.
+        fn upload_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(4),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut buffer = None;
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: an ordinary CPU-mapped D3D12 UPLOAD allocation.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut buffer,
+                ).unwrap();
+                let buffer: ID3D12Resource = buffer.unwrap();
+                buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                (buffer, mapped.cast())
             }
         }
 
@@ -2318,7 +2361,7 @@ void main() {
 
     /// Control group for the GPU-generated zero-count anomaly: the same
     /// signature, count offset and worker are used, but both argument and
-    /// count buffers live in persistently mapped CPU-visible memory.
+    /// count buffers live in proper CPU-visible UPLOAD memory.
     /// This separates WARP's basic ExecuteIndirect count semantics from
     /// producer UAV visibility, state transitions and default heap reuse.
     #[test]
@@ -2327,9 +2370,7 @@ void main() {
             assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "WARP control must run in CI");
             return;
         };
-        let (args, args_ptr, _) = warp.shared_buffer(64);
-        let (counts, count_ptr, _) = warp.shared_buffer(64);
-        let (_, hits_ptr, hits_gpu) = warp.shared_buffer(64);
+        let (args, args_ptr) = warp.upload_buffer(64);
         let signature = warp.signature(2, 12);
         // SAFETY: the two mapped allocations are at least 64 bytes each.
         unsafe {
@@ -2338,15 +2379,12 @@ void main() {
             for (index, word) in [2u32, 1, 1, 1, 1, 1, 3, 1, 1].iter().copied().enumerate() {
                 arg_words.add(4 + index).write_volatile(word);
             }
-            warp.list.ResourceBarrier(&[
-                transition(&args, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
-                transition(&counts, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
-            ]);
         }
-        warp.submit_and_wait();
         for (active, expected_hits) in [(0u32, 0u32), (1, 2), (3, 6), (4, 6)] {
-            // The previous GPU queue submission was fenced; CPU writes are
-            // complete before the next ExecuteIndirect command is enqueued.
+            let (counts, count_ptr) = warp.upload_buffer(64);
+            let (_, hits_ptr, hits_gpu) = warp.shared_buffer(64);
+            // CPU fills fresh UPLOAD counts and a fresh worker hit buffer.
+            // GENERIC_READ includes the D3D12 indirect-argument state.
             unsafe {
                 count_ptr.cast::<u32>().add(4).write_volatile(active);
                 hits_ptr.cast::<u32>().write_volatile(0);
