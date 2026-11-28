@@ -5116,6 +5116,195 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    /// CP-02I I2e-b2: unlike the separate-slot recording test, two CPU
+    /// recording threads race to mirror DIFFERENT generations into the SAME
+    /// title slot. Each record is immutable title memory; only the host
+    /// descriptor is shared. A GPU submission must never overlap a rewrite
+    /// of a shader-visible slot, so the two dispatches are fence-separated.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run explicitly on Windows WARP with the 1-MiB window grid"]
+    fn concurrent_mirror_same_slot_rebinds_after_fence_on_warp() {
+        use crate::shadow::{find, remove_test_window};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        const M: usize = 1 << 20;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("VICTORY_WINDOW_KB").as_deref(), Ok("1024"));
+        assert_eq!(std::env::var("VICTORY_CARD_WINDOWS_MB").as_deref(), Ok("0"));
+        let host = host().expect("WARP device");
+        let device = &host.device;
+        let heap = HostHeap::new(false, 1).expect("shader-visible mirror heap");
+
+        let mut title = vec![0u8; 16 * M];
+        let origin = title.as_ptr() as usize;
+        let cell = origin.next_multiple_of(4 * M);
+        let a = cell + M + 0x1000;
+        let b = cell + 5 * M + 0x1000;
+        assert!(b + 256 <= origin + title.len());
+        let (value_a, value_b) = (0x1257_9bdfu32, 0x2468_ace0u32);
+        title[a - origin..a - origin + 4].copy_from_slice(&value_a.to_le_bytes());
+        title[b - origin..b - origin + 4].copy_from_slice(&value_b.to_le_bytes());
+        let first = find(a as u64, 256).expect("first window");
+        let second = find(b as u64, 256).expect("second window");
+        assert!(!std::sync::Arc::ptr_eq(&first, &second));
+        first.update(a, 4);
+        second.update(b, 4);
+
+        let a_view = View::Constant(a as u64, 256);
+        let b_view = View::Constant(b as u64, 256);
+        let [a_index, a_generation] = super::super::words_for(a_view.clone());
+        let [b_index, b_generation] = super::super::words_for(b_view.clone());
+        let record_a = [VIEW_TAG, a_index, a_generation];
+        let record_b = [VIEW_TAG, b_index, b_generation];
+        let handle_a = std::ptr::from_ref(&record_a) as u64;
+        let handle_b = std::ptr::from_ref(&record_b) as u64;
+        let key_a = u64::from(a_generation) << 32 | u64::from(a_index);
+        let key_b = u64::from(b_generation) << 32 | u64::from(b_index);
+        assert_ne!(key_a, key_b, "records must name different generations or views");
+        assert_eq!(heap.mirror(0, handle_a, true), Some(a_view.clone()));
+        assert_eq!(heap.shows(0, &first.buffer), Some(true));
+
+        const READ_CBV: &str = r#"
+#define RS "DescriptorTable(CBV(b0)), UAV(u0)"
+cbuffer Source : register(b0) { uint value; };
+RWByteAddressBuffer result : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { result.Store(0, value); }
+"#;
+        let shader = crate::host::compile(READ_CBV, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile mirror CBV shader");
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &shader) }
+            .expect("mirror root signature");
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: shader.as_ptr().cast(),
+                    BytecodeLength: shader.len(),
+                },
+                ..Default::default()
+            })
+        }
+        .expect("mirror compute pipeline");
+        let mut output: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut output,
+            )
+        }
+        .expect("mirror UAV output");
+        let output = output.expect("mirror UAV output resource");
+        let back = host.read_back_buffer(8).expect("two-phase readback");
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .expect("mirror fence");
+
+        // Submissions are sequential: never rewrite slot 0 while a GPU
+        // command list might still access the earlier descriptor.
+        let dispatch = |phase: u64| {
+            let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .expect("mirror command allocator");
+            let list: ID3D12GraphicsCommandList = unsafe {
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            }
+            .expect("mirror command list");
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootDescriptorTable(0, heap.gpu_handle(0));
+                list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&back, (phase - 1) * 4, &output, 0, 4);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.Close().expect("close mirror command list");
+                host.queue().ExecuteCommandLists(&[Some(list.cast().expect("command list interface"))]);
+                host.queue().Signal(&fence, phase).expect("signal mirror fence");
+                let started = std::time::Instant::now();
+                while fence.GetCompletedValue() < phase {
+                    assert!(started.elapsed() < std::time::Duration::from_secs(10), "mirror WARP fence timeout");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        };
+        dispatch(1);
+
+        // Race the real mirror path (including quick-hit, the slot lock,
+        // descriptor creation, and kept-resource replacement) repeatedly.
+        // Source records stay at separate, immutable addresses throughout.
+        let gate = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let left = scope.spawn(|| {
+                for _ in 0..64 {
+                    gate.wait();
+                    assert_eq!(heap.mirror(0, handle_a, true), Some(a_view.clone()));
+                    gate.wait();
+                }
+            });
+            let right = scope.spawn(|| {
+                for _ in 0..64 {
+                    gate.wait();
+                    assert_eq!(heap.mirror(0, handle_b, true), Some(b_view.clone()));
+                    gate.wait();
+                }
+            });
+            for _ in 0..64 {
+                gate.wait();
+                gate.wait();
+            }
+            left.join().expect("first mirror recording thread");
+            right.join().expect("second mirror recording thread");
+        });
+
+        // Canonical last write is B; the cached key, resource owner and
+        // actual GPU-visible CBV must all agree, regardless of race order.
+        assert_eq!(heap.mirror(0, handle_b, true), Some(b_view));
+        assert_eq!(heap.made.get(0), Some(key_b));
+        assert_eq!(heap.shows(0, &second.buffer), Some(true));
+        assert_eq!(heap.shows(0, &first.buffer), Some(false));
+        dispatch(2);
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("map mirror readback");
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 8);
+            assert_eq!(&bytes[..4], &value_a.to_le_bytes(), "first GPU fence must read A");
+            assert_eq!(&bytes[4..], &value_b.to_le_bytes(), "second GPU fence must read B");
+            back.Unmap(0, None);
+        }
+
+        // Clear the title record and its host owner before freeing the
+        // synthetic title memory. The global window map cannot retain a
+        // pointer into this test's Vec after the test exits.
+        let empty = [0u32; 3];
+        assert_eq!(heap.mirror(0, std::ptr::from_ref(&empty) as u64, true), None);
+        assert!(heap.shows_none(0));
+        for address in [a, b] {
+            assert!(remove_test_window(address as u64, 256), "remove synthetic title window");
+        }
+    }
+
     /// Every host sampler heap backs all 2,048 hardware descriptors and
     /// reserves slot 2,047 as a null sentinel so `umin(index, 2047)` in
     /// `victory-shader` never reads past smaller title sampler heaps.

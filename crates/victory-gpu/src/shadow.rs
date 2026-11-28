@@ -5298,6 +5298,15 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// Test-only cleanup: a synthetic title buffer must not leave a global
+/// window entry pointing to memory freed when the test exits.
+#[cfg(test)]
+pub(crate) fn remove_test_window(address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len) else { return false };
+    let key = window_of(address, end, window());
+    LOOSE.write().unwrap_or_else(|e| e.into_inner()).remove(&key).is_some()
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
