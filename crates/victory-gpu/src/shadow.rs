@@ -6124,15 +6124,15 @@ mod window_tests {
         title[b - origin..b - origin + 4].copy_from_slice(&vb.to_le_bytes());
 
         let full = find(a as u64, WINDOW + 0x1000).expect("8-MiB backing");
-        let unsized = find(b as u64, 1).expect("unsized 4-MiB alias");
+        let root_view = find(b as u64, 1).expect("unsized 4-MiB alias");
         assert_eq!((full.start, full.len), (cell as u64, 2 * WINDOW));
-        assert!(Arc::ptr_eq(&full, &unsized), "no separate overlapping 4-MiB copy");
+        assert!(Arc::ptr_eq(&full, &root_view), "no separate overlapping 4-MiB copy");
         full.update(a, 4);
         full.update(b, 4);
 
         let heap = HostHeap::new(false, 3).expect("shader-visible descriptor heap");
         heap.raw_at(0, &full.buffer, a as u64 - full.start, 4);
-        heap.raw_at(1, &unsized.buffer, b as u64 - unsized.start, 4);
+        heap.raw_at(1, &root_view.buffer, b as u64 - root_view.start, 4);
         let mut output: Option<ID3D12Resource> = None;
         unsafe {
             device.CreateCommittedResource(
@@ -6215,7 +6215,7 @@ void main() {
             super::LIVE_WINDOW_ALIASES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         drop(full);
-        drop(unsized);
+        drop(root_view);
         assert!(!heap.shows_none(0), "first descriptor retains the GPU backing");
         assert!(!heap.shows_none(1), "unsized descriptor retains the GPU backing");
 
