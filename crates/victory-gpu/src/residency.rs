@@ -121,12 +121,27 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
+#[cfg(test)]
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_with_policy(was, physical, commit, false)
+}
+
+/// I4 is an opt-in earlier warning, not a change to the emergency commit
+/// thresholds. The larger release threshold avoids cache trim oscillation.
+fn next_pressure_with_policy(was: bool, physical: u64, commit: u64, early: bool) -> bool {
+    let (enter, leave) = if early { (6 * GIB, 8 * GIB) } else { (3 * GIB, 5 * GIB) };
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < leave || commit < 6 * GIB
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= enter || commit <= 4 * GIB
     }
+}
+
+/// An isolated I4 A/B switch. The default keeps the I3 thresholds, and
+/// `VICTORY_RESIDENCY=0` continues to turn the policy off altogether.
+pub(crate) fn early_pressure() -> bool {
+    static EARLY: OnceLock<bool> = OnceLock::new();
+    *EARLY.get_or_init(|| std::env::var_os("VICTORY_I4_EARLY_PRESSURE").is_some_and(|v| v == "1"))
 }
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
@@ -138,7 +153,7 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure_with_policy(was, physical, commit, early_pressure());
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -147,6 +162,7 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
+                early_i4_policy = early_pressure(),
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -217,6 +233,18 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn i4_early_pressure_has_hysteresis_without_changing_commit_thresholds() {
+        assert!(next_pressure_with_policy(false, 6 * GIB, 16 * GIB, true));
+        assert!(next_pressure_with_policy(true, 7 * GIB, 16 * GIB, true));
+        assert!(!next_pressure_with_policy(true, 8 * GIB, 16 * GIB, true));
+        assert!(!next_pressure_with_policy(false, 7 * GIB, 16 * GIB, true));
+        assert!(next_pressure_with_policy(false, 12 * GIB, 4 * GIB, true));
+        assert!(next_pressure_with_policy(true, 12 * GIB, 5 * GIB, true));
+        assert!(!next_pressure_with_policy(true, 12 * GIB, 6 * GIB, true));
+        assert!(!next_pressure_with_policy(false, 7 * GIB, 16 * GIB, false));
     }
 
     #[test]

@@ -540,6 +540,42 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+// CP-02I I4: the source-staging limit previously ignored the second, zlib
+// -> BCPack intermediate allocation. Account for both only in the opt-in
+// memory-policy profile; the earlier queue behaviour stays the reference.
+fn i4_intermediate_budget() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_I4_DSTORAGE_BUDGET").is_some_and(|v| v == "1"))
+}
+
+fn i4_dstorage_stats() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_I4_DSTORAGE_STATS").is_some_and(|v| v == "1"))
+}
+
+static INTERMEDIATE_LIVE: AtomicU64 = AtomicU64::new(0);
+static INTERMEDIATE_PEAK: AtomicU64 = AtomicU64::new(0);
+static INTERMEDIATE_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the whole allocation until the decoder has finished using its
+/// buffer, even when a request fails partway through the second stage.
+struct IntermediateInFlight(u64);
+
+impl IntermediateInFlight {
+    fn new(bytes: u64) -> Self {
+        let now = INTERMEDIATE_LIVE.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        INTERMEDIATE_PEAK.fetch_max(now, Ordering::Relaxed);
+        INTERMEDIATE_MADE.fetch_add(1, Ordering::Relaxed);
+        Self(bytes)
+    }
+}
+
+impl Drop for IntermediateInFlight {
+    fn drop(&mut self) {
+        INTERMEDIATE_LIVE.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
     next_id: u64,
@@ -828,6 +864,16 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            if i4_dstorage_stats() {
+                tracing::info!(
+                    intermediate_live_mib = INTERMEDIATE_LIVE.load(Ordering::Relaxed) >> 20,
+                    intermediate_peak_mib = INTERMEDIATE_PEAK.load(Ordering::Relaxed) >> 20,
+                    intermediate_allocations = INTERMEDIATE_MADE.load(Ordering::Relaxed),
+                    compressed_source_in_flight_mib = self.staged >> 20,
+                    requests_waiting = waiting,
+                    "dstorage I4 memory census"
+                );
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -838,6 +884,10 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
+        self.start_with_policy(i4_intermediate_budget())
+    }
+
+    fn start_with_policy(&mut self, i4: bool) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
@@ -846,8 +896,8 @@ impl Lanes {
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let staging = staging_bytes_with_policy(&request, i4);
+        if self.staged > 0 && self.staged.saturating_add(staging) > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
@@ -966,13 +1016,22 @@ impl Lane {
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
-fn staging_bytes(request: &Request) -> u64 {
+fn staging_bytes_with_policy(request: &Request, i4: bool) -> u64 {
     let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    let source = if buffered && request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
-    }
+    };
+    // This allocation is in addition to the compressed source, whether
+    // the compressed bytes came from a file or from memory. Large requests
+    // may still run alone; none is refused or truncated by the soft budget.
+    let intermediate = if i4 && request.options & ZLIB != 0 && request.options & BCPACK != 0 {
+        u64::from(request.intermediate_size)
+    } else {
+        0
+    };
+    source.saturating_add(intermediate)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1408,6 +1467,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
+    let _intermediate = (bc != 0 && options & ZLIB != 0)
+        .then(|| IntermediateInFlight::new(u64::from(request.intermediate_size)));
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
@@ -2273,6 +2334,55 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn i4_admission_counts_intermediate_bytes_only_when_both_decoders_run() {
+        let mut both = request(ZLIB | (1 << 1), std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        both.source_size = 20;
+        both.intermediate_size = 60;
+        assert_eq!(staging_bytes_with_policy(&both, false), 20);
+        assert_eq!(staging_bytes_with_policy(&both, true), 80);
+        let mut memory_source = both;
+        memory_source.options |= MEMORY_SOURCE;
+        assert_eq!(staging_bytes_with_policy(&memory_source, true), 60);
+        let mut zlib_only = both;
+        zlib_only.options = ZLIB;
+        assert_eq!(staging_bytes_with_policy(&zlib_only, true), 20);
+    }
+
+    #[test]
+    fn i4_intermediate_admission_limits_simultaneous_decoders_without_dropping_jobs() {
+        let mut lanes = lanes(100);
+        lanes.lanes.insert(0, Lane::new(0, 64));
+        for _ in 0..2 {
+            let mut request = request(ZLIB | (1 << 1), std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+            request.source_size = 20;
+            request.intermediate_size = 60;
+            let note = Note::default();
+            lanes.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(Read { request, note }));
+        }
+        // Inspect the opted-in budget directly without changing the global
+        // environment shared by other tests.
+        assert_eq!(
+            lanes.lanes[&0].unsubmitted.iter().filter_map(|command| match command {
+                Command::Read(read) => Some(staging_bytes_with_policy(&read.request, true)),
+                _ => None,
+            }).sum::<u64>(),
+            160
+        );
+        // One 80-byte request may run under the 100-byte budget. The next
+        // must wait for its completion; neither request is dropped.
+        lanes.submit(0, false);
+        let first = lanes.start_with_policy(true).unwrap();
+        assert_eq!(first.request.intermediate_size, 60);
+        assert_eq!(first.staging, 80);
+        assert!(lanes.start_with_policy(true).is_none());
+        lanes.finish(&first, Ok(()));
+        let second = lanes.start_with_policy(true).unwrap();
+        assert_eq!(second.staging, 80);
+        lanes.finish(&second, Ok(()));
+        assert_eq!(lanes.staged, 0);
     }
 
     #[test]

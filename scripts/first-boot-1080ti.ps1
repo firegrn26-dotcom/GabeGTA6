@@ -9,6 +9,9 @@
 # expensive memory-map/category tracing, for one bounded hardware test only.
 # CP-02I I3 -WindowBudgetMB is a separate opt-in cap on CPU title-window
 # copies during memory pressure; its default is off for a matched A/B run.
+# CP-02I I4 -MemoryDiagnostics enables matched, periodic memory census;
+# -MemoryPolicy additionally enables earlier pressure and DirectStorage
+# intermediate-byte admission. Both retain the existing 2-GiB watchdog floor.
 # Example:
 #   .\scripts\first-boot-1080ti.ps1 -GameExe 'D:\MyGame\game_scarlett_master.exe' -Run -ScanExe
 param(
@@ -18,6 +21,8 @@ param(
     [switch]$SelfTest,
     [switch]$Performance,
     [switch]$WindowGrid1M,
+    [switch]$MemoryDiagnostics,
+    [switch]$MemoryPolicy,
     [ValidateRange(0, 8192)][int]$WindowBudgetMB = 0,
     [ValidateRange(30, 900)][int]$MaxSeconds = 180,
     [string]$LogDir = ''
@@ -32,6 +37,8 @@ function New-Cp02eLaunchOptions {
     param(
         [bool]$FastMode,
         [bool]$Grid1M = $false,
+        [bool]$Census = $false,
+        [bool]$Policy = $false,
         [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
@@ -64,6 +71,21 @@ function New-Cp02eLaunchOptions {
         # VICTORY_* variables before starting the process.
         $options.More.VICTORY_WINDOW_BUDGET_MB = [string]$BudgetMB
     }
+    if ($Census -or $Policy) {
+        # The VirtualQuery walk may pause other threads for hundreds of ms.
+        # Every second memory line (about 10 s) balances detail and overhead.
+        $options.More.VICTORY_MEMORY_CATEGORIES = '1'
+        $options.More.VICTORY_MEMORY_MAP = '2'
+        $options.More.VICTORY_I4_DSTORAGE_STATS = '1'
+        $options.More.VICTORY_RESIDENCY = '1'
+    }
+    if ($Policy) {
+        # Exactly these switches differ from the I4 reference run.
+        $options.More.VICTORY_I4_EARLY_PRESSURE = '1'
+        $options.More.VICTORY_I4_DSTORAGE_BUDGET = '1'
+        # Deliberately preserve VICTORY_KEEP_FREED: freeing GPU-visible
+        # resources early can cause title reads to lose the D3D12 device.
+    }
     if ($Grid1M) {
         # Smaller windows only for asks with known lengths. Unsized GPU root
         # views retain their existing 4-MiB span, avoiding read truncation.
@@ -89,6 +111,8 @@ if ($SelfTest) {
     $fastOptions = New-Cp02eLaunchOptions -FastMode $true -TargetExe 'X:\fixture.exe' -Seconds 360 -DiagnosticsDir 'X:\logs'
     $gridOptions = New-Cp02eLaunchOptions -FastMode $true -Grid1M $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $budgetOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
+    $censusOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
+    $policyOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Policy $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
     }
@@ -116,6 +140,21 @@ if ($SelfTest) {
         $budgetOptions.MinFreeGB -ne 2 -or $budgetOptions.MipDrop -ne 3 -or
         $budgetOptions.Scale -ne 0.5 -or $budgetOptions.MaxSeconds -ne 90) {
         throw 'CP-02I I3 RAM cap must be opt-in, safe-profile compatible and watchdog bounded.'
+    }
+    foreach ($options in @($censusOptions, $policyOptions)) {
+        if (-not $options.ContainsKey('Safe') -or $options.MinFreeGB -ne 2 -or
+            $options.MaxSeconds -ne 90 -or $options.More.VICTORY_WINDOW_BUDGET_MB -ne '2048' -or
+            $options.More.VICTORY_MEMORY_CATEGORIES -ne '1' -or
+            $options.More.VICTORY_MEMORY_MAP -ne '2' -or
+            $options.More.VICTORY_I4_DSTORAGE_STATS -ne '1' -or
+            $options.More.VICTORY_RESIDENCY -ne '1') {
+            throw 'CP-02I I4 A/B must keep the same diagnostics, budget and watchdog.'
+        }
+    }
+    foreach ($name in @('VICTORY_I4_EARLY_PRESSURE', 'VICTORY_I4_DSTORAGE_BUDGET')) {
+        if ($censusOptions.More.ContainsKey($name) -or -not $policyOptions.More.ContainsKey($name)) {
+            throw "CP-02I I4 opt-in is not isolated: $name"
+        }
     }
     Write-Host 'CP-02E PS5.1 self-test PASS (game execution not attempted)'
     return
@@ -169,6 +208,8 @@ $metadata = @(
     "Host executable: $victory",
     "Host executable SHA256: $((Get-FileHash -LiteralPath $victory -Algorithm SHA256).Hash)",
     "I3 optional CPU window budget (MiB; zero disables): $WindowBudgetMB",
+    "I4 memory diagnostics: $([bool]($MemoryDiagnostics -or $MemoryPolicy))",
+    "I4 early-memory policy: $([bool]$MemoryPolicy)",
     "GPU cache: $env:VICTORY_CACHE_DIR",
     "Save data: $env:VICTORY_DATA_DIR",
     "Logs: $LogDir"
@@ -221,11 +262,20 @@ if ($WindowGrid1M) {
 if ($WindowBudgetMB -gt 0) {
     Write-Warning "CP-02I I3 opt-in RAM cap: $WindowBudgetMB MiB. Idle CPU windows may be recopied; measure both RAM and frame time."
 }
+if ($MemoryDiagnostics -or $MemoryPolicy) {
+    Write-Warning 'CP-02I I4 memory census enabled: address-space walks can temporarily delay rendering.'
+}
+if ($MemoryPolicy) {
+    Write-Warning 'CP-02I I4 policy enabled: early RAM pressure and bounded DirectStorage intermediates; GPU-resource retention unchanged.'
+}
 $mode = if ($WindowGrid1M) { 'Performance + CP-02H 1-MiB sized windows' } elseif ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
 if ($WindowBudgetMB -gt 0) { $mode += " + I3 CPU window budget $WindowBudgetMB MiB" }
+if ($MemoryDiagnostics -or $MemoryPolicy) { $mode += ' + I4 memory census' }
+if ($MemoryPolicy) { $mode += ' + I4 early-memory policy' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
-$launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
+$launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
+    -Census ([bool]$MemoryDiagnostics) -Policy ([bool]$MemoryPolicy) -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
 Write-Host "CP-02E finished. Keep the files in $LogDir for our analysis; do not upload game assets."
