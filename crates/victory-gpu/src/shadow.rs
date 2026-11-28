@@ -5300,7 +5300,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Test-only cleanup: a synthetic title buffer must not leave a global
 /// window entry pointing to memory freed when the test exits.
-#[cfg(test)]
+#[cfg(all(test, feature = "diagnostics"))]
 pub(crate) fn remove_test_window(address: u64, len: u64) -> bool {
     let Some(end) = address.checked_add(len) else { return false };
     let key = window_of(address, end, window());
