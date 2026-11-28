@@ -47,6 +47,7 @@ function New-Cp02eLaunchOptions {
             VICTORY_LAND_ECHO = '0'
             VICTORY_LOG = 'info'
             VICTORY_D3D12_DRED = 'light'
+            VICTORY_XMEM_TRACE = '1'
         }
     }
     if (-not $FastMode) { $options.Safe = $true }
@@ -69,7 +70,8 @@ if ($SelfTest) {
     }
     foreach ($options in @($safeOptions, $fastOptions)) {
         if ($options.MinFreeGB -ne 2 -or $options.MipDrop -ne 3 -or $options.Scale -ne 0.5 -or
-            $options.More.VICTORY_UNDER_WIDE -ne '0' -or $options.More.VICTORY_LAND_ECHO -ne '0') {
+            $options.More.VICTORY_UNDER_WIDE -ne '0' -or $options.More.VICTORY_LAND_ECHO -ne '0' -or
+            $options.More.VICTORY_XMEM_TRACE -ne '1') {
             throw 'Performance selection must not relax the RAM guard or graphics-safety preset.'
         }
     }
