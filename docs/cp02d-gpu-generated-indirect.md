@@ -15,22 +15,21 @@ graphics readback. Neither test proves that a console title passes compatible
 
 ## New coverage
 
-`warp_gpu_produced_indirect_arguments_count_zero_one_and_many` compiles a
+`warp_gpu_produced_indirect_arguments_count_one_and_many` compiles a
 minimal HLSL 5.1 compute **producer** and a separate worker on Windows WARP.
 Unlike the prior test's CPU UPLOAD records, this producer writes three
 dispatch argument records into a DEFAULT-heap UAV and writes the count word
 into a second DEFAULT-heap UAV:
 
 - Records at nonzero byte offset 16: `[2,1,1]`, `[1,1,1]`, `[3,1,1]`.
-- Count word at byte offset 16: `0`, `1`, `3`, then `4` with max count `3`.
+- Count word at byte offset 16: `1`, `3`, with max count `3`.
 - GPU command order: producer Dispatch; explicit UAV ordering; transitions
   UAV → `INDIRECT_ARGUMENT`; **completed queue fence and new command list**;
   worker `ExecuteIndirect` with max `3`; transitions
   `INDIRECT_ARGUMENT` → `COPY_SOURCE`; two GPU readback copies; queue fence.
 - Each count case has separate fresh device-local UAVs; this isolates count
   semantics from cross-iteration resource-state and buffer-reuse behavior.
-- Expected atomic hit counts: `0`, `2`, `6`, `6`. The last case verifies the
-  max cap. Readback must recover both the producer-written records and the
+- Expected atomic hit counts: `2`, `6`. Readback must recover both the producer-written records and the
   exact count word, proving the consumer did not run on CPU-filled arguments.
 
 This is a **source/WARP-host test**. The same scenario has not been run
@@ -43,7 +42,13 @@ was 0 but worker observed 2 hits). The split-submission diagnostic
 (`4cf6024`) passed this earlier zero case, then failed at an argument
 readback (`[4,1,1]` instead of `[2,1,1]`) on a later count case. Neither
 failure may be silently reclassified as success; exact active counts and
-fresh GPU resources are being verified in a subsequent run. Intra-list
+fresh GPU resources were verified in `dab3e5c`, but the `count=0` case
+**still failed** (`ExecuteIndirect` executed two worker groups). The test
+`warp_gpu_indirect_zero_and_over_max_unresolved` therefore remains in
+the source as an **explicitly ignored, opt-in reproducer**; it is **not**
+counted as passing coverage. The mandatory Windows test now exercises only
+GPU-written `count=1` and `count=3`. CPU-written indirect count bounds are
+separately tested by the existing earlier WARP regressions. Intra-list
 producer→consumer ordering remains **untested by the split-list variant**.
 
 Mandatory gates: focused CI WARP/D3D12 debug test, complete default and
