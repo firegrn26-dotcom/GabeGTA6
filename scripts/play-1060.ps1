@@ -41,7 +41,9 @@ param(
     # Only when supplied: first-boot watchdog, file logs and memory sampling.
     [ValidateRange(0, 1800)][int]$MaxSeconds = 0,
     [string]$LogDir = '',
-    [ValidateRange(1, 16)][double]$MinFreeGB = 2
+    # The ~500-MiB floor is for explicitly requested, short diagnostics only.
+    # Normal launches still stop with 2 GiB of free physical memory.
+    [ValidateRange(0.48828125, 16)][double]$MinFreeGB = 2
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -144,6 +146,9 @@ if ($Shaders.Count -gt 0) {
 }
 $Exe = (Resolve-Path $Exe).Path
 if ($MaxSeconds -eq 0) {
+    if ($MinFreeGB -lt 1) {
+        throw 'A sub-1-GiB watchdog requires bounded -MaxSeconds and -LogDir.'
+    }
     Push-Location $root   # victory.toml is looked for here
     try { & $victory run $Exe --execute --console $console } finally { Pop-Location }
     return
@@ -173,7 +178,10 @@ $previousCpuSeconds = 0.0
 $previousElapsed = 0.0
 try {
     while (-not $process.HasExited) {
-        Start-Sleep -Seconds 3
+        # At 500 MiB there is much less reaction time. This is still not a
+        # guarantee: the host could stall before the PowerShell watchdog runs.
+        if ($MinFreeGB -lt 1) { Start-Sleep -Milliseconds 1000 }
+        else { Start-Sleep -Seconds 3 }
         $process.Refresh()
         if ($process.HasExited) { break }
         $elapsed = ((Get-Date) - $started).TotalSeconds
@@ -185,6 +193,11 @@ try {
         try {
             $freeGB = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory * 1KB / 1GB
         } catch {
+            if ($MinFreeGB -lt 1) {
+                $stopReason = 'free-RAM telemetry unavailable during low-memory experiment'
+                Write-Warning "$stopReason`: $($_.Exception.Message)"
+                break
+            }
             Write-Warning "Free-RAM query failed: $($_.Exception.Message)"
         }
         $privateGB = $process.PrivateMemorySize64 / 1GB
@@ -200,7 +213,11 @@ try {
         $previousCpuSeconds = $cpuSeconds
         $previousElapsed = $elapsed
         if ($freeGB -ge 0 -and $freeGB -lt $MinFreeGB) {
-            $stopReason = "free system memory under $MinFreeGB GiB"
+            $stopReason = if ($MinFreeGB -lt 1) {
+                "free system memory under $([math]::Round($MinFreeGB * 1024)) MiB"
+            } else {
+                "free system memory under $MinFreeGB GiB"
+            }
             break
         }
     }
