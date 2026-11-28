@@ -5990,6 +5990,113 @@ mod window_tests {
         assert!(map.is_empty());
     }
 
+    /// Dedicated Windows CI process: make real WARP D3D12 resources through
+    /// `find`, use both descriptor addresses, and read GPU bytes back. The
+    /// 1-MiB setting and software adapter have process-global OnceLocks,
+    /// so do not run this in the ordinary parallel workspace test process.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run explicitly on Windows with VICTORY_WINDOW_KB=1024 and VICTORY_D3D12_WARP=1"]
+    fn shadow_aliases_reuse_same_warp_resource_with_readback() {
+        use super::{LOOSE, find, window, window_aliases};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        assert_eq!(window(), 1 << 20, "the CI test must use the fine 1-MiB grid");
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("VICTORY_CARD_WINDOWS_MB").as_deref(), Ok("0"));
+        let host = crate::host::host().expect("Windows CI needs a real WARP D3D12 device");
+
+        const M: usize = 1 << 20;
+        let mut title = vec![0u8; 8 * M];
+        let origin = title.as_ptr() as usize;
+        let cell = origin.next_multiple_of(WINDOW as usize);
+        assert!(cell + WINDOW as usize <= origin + title.len());
+        let (a, b) = (cell + M + 0x1000, cell + 2 * M + 0x2000);
+        let (value_a, value_b) = (0x1234_5678u32, 0xabcd_ef01u32);
+        title[a - origin..a - origin + 4].copy_from_slice(&value_a.to_le_bytes());
+        title[b - origin..b - origin + 4].copy_from_slice(&value_b.to_le_bytes());
+
+        // The unsized ask creates a full 4-MiB window. Both sized asks must
+        // keep their own stable names, yet share that *same* GPU resource.
+        let full = find(cell as u64 + 0x1000, 1).expect("full title window");
+        let first = find(a as u64, 256).expect("first sized alias");
+        let second = find(b as u64, 256).expect("second sized alias");
+        assert!(Arc::ptr_eq(&full, &first) && Arc::ptr_eq(&first, &second));
+        assert_eq!(first.gpu(a as u64), full.gpu(a as u64));
+        assert_eq!(second.gpu(b as u64), full.gpu(b as u64));
+        assert!(window_aliases()[0] >= 2, "two named aliases must be recorded");
+
+        // Real CBVs exercise the GPU addresses used by descriptor/host.rs.
+        // Both views address the existing full resource, at distinct offsets.
+        let device = &host.device;
+        let descriptors: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                ..Default::default()
+            })
+        }
+        .expect("CBV descriptor heap on WARP");
+        unsafe {
+            let first_at = descriptors.GetCPUDescriptorHandleForHeapStart();
+            let next_at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: first_at.ptr + device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            };
+            device.CreateConstantBufferView(
+                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: first.gpu(a as u64), SizeInBytes: 256 }),
+                first_at,
+            );
+            device.CreateConstantBufferView(
+                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: second.gpu(b as u64), SizeInBytes: 256 }),
+                next_at,
+            );
+        }
+
+        // Bring both ranges up to date before the GPU copy. Card-side
+        // staging is disabled for this isolated test; actual game fallback
+        // and the normal card budget are unchanged.
+        assert!(full.card.is_none(), "WARP alias test must use the mapped shared buffer");
+        full.update(a, 4);
+        full.update(b, 4);
+
+        let back = host.read_back_buffer(8).expect("WARP readback buffer");
+        let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+            .expect("WARP command allocator");
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }
+        .expect("WARP command list");
+        let commands: ID3D12CommandList = list.cast().expect("command list interface");
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("WARP fence");
+        unsafe {
+            list.CopyBufferRegion(&back, 0, &first.buffer, a as u64 - full.start, 4);
+            list.CopyBufferRegion(&back, 4, &second.buffer, b as u64 - full.start, 4);
+            list.Close().expect("close copy list");
+            host.queue().ExecuteCommandLists(&[Some(commands)]);
+            host.queue().Signal(&fence, 1).expect("signal WARP fence");
+            let started = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "WARP readback fence timed out");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("map WARP readback");
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 8);
+            assert_eq!(&bytes[..4], &value_a.to_le_bytes());
+            assert_eq!(&bytes[4..], &value_b.to_le_bytes());
+            back.Unmap(0, None);
+        }
+
+        // No in-flight work remains after the fence. Remove all three names
+        // together so this test leaves no title pointer in the global table.
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        for key in [(cell as u64, WINDOW), (cell as u64 + M as u64, M as u64), (cell as u64 + 2 * M as u64, M as u64)] {
+            assert!(map.remove(&key).is_some(), "every alias key must exist");
+        }
+        super::LIVE_WINDOW_ALIASES.fetch_sub(2, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {
         const M: u64 = 1 << 20;

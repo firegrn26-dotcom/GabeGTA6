@@ -48,6 +48,11 @@ Those measurements do **not** isolate how much the patch can save.
    range; two keys share one object and external list refs block release.
 2. Existing `window_victims` unique-identity and Windows WARP/GPU regression
    suites remain green, including diagnostic features and Clippy.
+   The dedicated I2c diagnostic test uses WARP to create the actual full
+   `shadow::find` resource, bind two CBVs at the named fine-grid addresses,
+   submit both source-offset GPU copies, wait for a fence, and check CPU
+   readback values. Its 1-MiB and software-adapter settings live only in the
+   isolated Windows CI test process, not in the usual host/game profile.
 3. Build artifact is checksummed and only then offered for an actual GTX
    1080 Ti A/B experiment; compare two runs at a comparable frame/scene,
    avoid heavy Windows VirtualQuery scans in timed runs, and retain the
