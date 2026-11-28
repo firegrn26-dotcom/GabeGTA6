@@ -2996,6 +2996,59 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// I4.2: a *non-mutating* snapshot of the distinct loose-window backing
+/// objects and the two kinds of references visible to this layer. COM
+/// references include descriptor slots, recorded lists and other GPU-side
+/// owners. Extra Arc references include lists and an ongoing pass; neither
+/// alone proves a command has been submitted or a fence is outstanding.
+/// Thus the four buckets are disjoint, unlike `window_use()`'s counters.
+#[cfg(feature = "diagnostics")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowOwnerCensus {
+    /// Buckets: map-only, external COM only, external Arc only, both.
+    pub(crate) counts: [u64; 4],
+    pub(crate) bytes: [u64; 4],
+    /// Total named keys (a backing may have several keys).
+    pub(crate) names: u64,
+    pub(crate) placed_bytes: u64,
+    pub(crate) mapped_bytes: u64,
+    pub(crate) card_bytes: u64,
+    pub(crate) unsized_bytes: u64,
+    pub(crate) largest_backing_bytes: u64,
+}
+
+/// A borrowed map entry contributes one reference for *each alias key*.
+/// Count external owners only after subtracting **all** those keys; otherwise
+/// I4.1's extra names would be mistaken for GPU-list retention.
+#[cfg(any(test, feature = "diagnostics"))]
+fn window_owner_bucket(named_refs: usize, arc_refs: usize, com_refs: u32) -> usize {
+    usize::from(com_refs > 1) + usize::from(arc_refs > named_refs) * 2
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_owner_census() -> WindowOwnerCensus {
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let grouped = window_alias_keys(&map);
+    let mut census = WindowOwnerCensus {
+        names: map.len() as u64,
+        ..Default::default()
+    };
+    for keys in grouped.values() {
+        let Some(shadow) = map.get(&keys[0]) else { continue };
+        let bucket = window_owner_bucket(
+            keys.len(), Arc::strong_count(shadow), crate::host::references(&shadow.buffer),
+        );
+        census.counts[bucket] += 1;
+        census.bytes[bucket] = census.bytes[bucket].saturating_add(shadow.len);
+        if shadow.place.is_some() { census.placed_bytes += shadow.len; }
+        if shadow.mapped { census.mapped_bytes += shadow.len; }
+        if shadow.card.is_some() { census.card_bytes += shadow.len; }
+        if shadow.unsized_asks.load(Ordering::Relaxed) > 0 { census.unsized_bytes += shadow.len; }
+        census.largest_backing_bytes = census.largest_backing_bytes.max(shadow.len);
+    }
+    census
+}
+
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
 /// keeps today's sweep. A positive value caps the copies only in the Watch
 /// and High RAM bands; Calm is unchanged.
@@ -6015,6 +6068,18 @@ mod window_tests {
     use std::{collections::BTreeMap, sync::Arc};
 
     #[test]
+    fn i42_owner_bucket_subtracts_all_named_aliases_and_separates_reference_kinds() {
+        // Two registry names are two ordinary Arc references, not two GPU
+        // owners. A COM-backed descriptor on its own is a different class.
+        assert_eq!(super::window_owner_bucket(2, 2, 1), 0);
+        assert_eq!(super::window_owner_bucket(2, 2, 3), 1);
+        assert_eq!(super::window_owner_bucket(2, 3, 1), 2);
+        assert_eq!(super::window_owner_bucket(2, 4, 3), 3);
+        assert_eq!(super::window_owner_bucket(3, 3, 1), 0);
+        assert_eq!(super::window_owner_bucket(3, 4, 2), 3);
+    }
+
+    #[test]
     fn i41_covering_copy_reuses_full_backing_only_for_complete_ranges() {
         const M: u64 = 1 << 20;
         let base = 0x9_0000_0000;
@@ -6133,6 +6198,9 @@ mod window_tests {
         let heap = HostHeap::new(false, 3).expect("shader-visible descriptor heap");
         heap.raw_at(0, &full.buffer, a as u64 - full.start, 4);
         heap.raw_at(1, &root_view.buffer, b as u64 - root_view.start, 4);
+        let owners = super::window_owner_census();
+        assert!(owners.counts[3] > 0 && owners.bytes[3] >= 2 * WINDOW,
+            "both registry aliases and both GPU SRVs must be counted as one COM+Arc-held backing");
         let mut output: Option<ID3D12Resource> = None;
         unsafe {
             device.CreateCommittedResource(

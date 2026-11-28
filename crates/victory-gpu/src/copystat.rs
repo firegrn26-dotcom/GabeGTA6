@@ -618,6 +618,13 @@ fn memory_categories() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_MEMORY_CATEGORIES"))
 }
 
+/// I4.2's distinct backing/owner report is opt-in: walking the title-window
+/// registry and probing COM reference counts costs CPU time during loading.
+fn window_owners() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_I42_WINDOW_OWNERS"))
+}
+
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
 fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
@@ -1056,6 +1063,32 @@ fn log_memory() {
         tracing::info!(
             "memory by category (VICTORY_MEMORY_CATEGORIES=1, approximate and overlapping, not a sum): {}",
             category_text(fields)
+        );
+    }
+    if window_owners() {
+        // A window's Arc count includes all map alias keys; COM count is a
+        // separate ownership dimension. The 4 buckets are disjoint, so
+        // their totals can be reconciled to distinct loose backings.
+        // Host STARTED/FINISHED counters bracket the walk, not each owner:
+        // they do NOT prove a particular list is still in flight.
+        let before = crate::host::submissions();
+        let owners = crate::shadow::window_owner_census();
+        let after = crate::host::submissions();
+        tracing::info!(
+            "CP-02I I4.2 owner census (unique loose backings, MiB; COM may be a descriptor or list; Arc may be a list or current pass): \
+             map-only {} / {:.0} MiB, external COM only {} / {:.0} MiB, external Arc only {} / {:.0} MiB, \
+             both COM and Arc {} / {:.0} MiB; named keys {}, total unique {}, alias keys {}, \
+             placed {:.0} MiB, CPU mapped {:.0} MiB, card twin {:.0} MiB, unsized {:.0} MiB, \
+             largest backing {:.0} MiB; submitted {}..{}, finished {}..{} (not per-resource fences)",
+            owners.counts[0], mb(owners.bytes[0]),
+            owners.counts[1], mb(owners.bytes[1]),
+            owners.counts[2], mb(owners.bytes[2]),
+            owners.counts[3], mb(owners.bytes[3]),
+            owners.names, owners.counts.iter().sum::<u64>(),
+            owners.names.saturating_sub(owners.counts.iter().sum::<u64>()),
+            mb(owners.placed_bytes), mb(owners.mapped_bytes), mb(owners.card_bytes),
+            mb(owners.unsized_bytes), mb(owners.largest_backing_bytes),
+            before.0, after.0, before.1, after.1,
         );
     }
 }
