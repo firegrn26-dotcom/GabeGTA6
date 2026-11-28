@@ -103,3 +103,103 @@ I4 demonstrates opt-in budget accounting for intermediate decompression
 buffers, tests scheduler admission and pressure hysteresis, and enables a
 matched memory census. It deliberately does **not** claim the underlying
 20 GiB private-heap growth is fixed. Follow-up work is gated on A/B evidence.
+
+## Actual GTX 1080 Ti A/B capture, 2026-11-28 (19:35 Moscow)
+
+Source: user-supplied `I4-AB-logs.zip`, comprising both `memory.csv`,
+`stdout.log`, `stderr.log`, preflight and GPU capability reports. The archive
+passed ZIP integrity checks. Both runs used the same I4 host executable
+SHA-256 `5138415db041f105abd2db1d31d24e7a20152b8698b719de4efab59127d2984a`.
+No title data was stored in the repository.
+
+**Result: neither mode avoided the 2-GiB physical-RAM watchdog.** The last
+3-second script samples were:
+
+| Script metric | A reference | B I4 policy |
+| --- | ---: | ---: |
+| Last CSV sample | 37 s | 40 s |
+| Private bytes | 17.39 GiB | 18.03 GiB |
+| Working set | 16.29 GiB | 17.01 GiB |
+| Free physical RAM | 1.54 GiB | 1.33 GiB |
+| Free RAM at first 3-s sample | 14.08 GiB | 14.44 GiB |
+| Exit | watchdog | watchdog |
+
+The last comparable *loading phase*, identified by ~549 loose title-memory
+windows and ~24,000 host textures, was recorded at different elapsed times
+and must **not** be mistaken for a precisely time-aligned comparison:
+
+| Detailed `copystat` | A (about 34 s) | B (about 38 s) |
+| --- | ---: | ---: |
+| Private bytes | 16,152 MiB | 16,784 MiB |
+| Working set | 14,362 MiB | 15,646 MiB |
+| Free physical RAM | 3,803 MiB | 2,648 MiB |
+| All host title-memory copies | 3,077 MiB | 3,070 MiB |
+| Loose window copies | 2,400 MiB | 2,392 MiB |
+| Loose windows held by GPU lists/pass | 2,384 MiB | 2,380 MiB |
+| Loose windows shown by descriptor slots | 2,388 MiB | 2,276 MiB |
+| Unsized root-window copies | 792 MiB | 760 MiB |
+| Distinct title memory covered by loose windows | 2,020 MiB | 2,024 MiB |
+| Overlap (separate copies covering common title bytes) | 380 MiB | 368 MiB |
+| Host textures (all) | 2,647 MiB | 2,677 MiB |
+| Texture pool blocks | 2,816 MiB | 2,176 MiB |
+| Staging pool blocks | 576 MiB | 256 MiB |
+| Host lists alive | 870 | 985 |
+| LOCAL GPU use of 10,339 MiB budget | 5,140 MiB | 4,587 MiB |
+| NON_LOCAL (shared) GPU use | 5,040 MiB | 4,940 MiB |
+
+**The early pressure control worked as configured**: B emitted
+`early_i4_policy=true` when free RAM was 5,739 MiB, while A emitted
+`early_i4_policy=false` at 2,358 MiB. B's lower texture/staging pool blocks
+are *consistent with* early trimming but not proof of an isolated 960-MiB
+physical saving: stages, active resources and pool ownership differed. The
+remaining growth overwhelmed the relief within seconds.
+
+**The zlib→BCPack intermediate admission did not exercise its target path**:
+the I4 counter reported zero live/peak bytes and zero allocations in both
+runs. B reported 361 DirectStorage requests waiting at one census, but this
+does not establish decompression-buffer retention. Do not claim this policy
+caused the loading-time difference.
+
+The last A `VirtualQuery` census (about 34 s, before the watchdog) attributed
+resident pages to: mapped title pages ~3,993 MiB; process heap segments
+~2,257 MiB; other private allocations >=1 MiB ~2,261 MiB; write-combined
+buffers shared with GPU ~1,666 MiB; windows and other 4-MiB allocations
+~1,631 MiB; host file mappings ~1,025 MiB. These classifications can overlap
+the `copystat` ownership counters; do not sum them against Private Bytes.
+The ~3,977-MiB reserved title-page pool had **0 MiB resident**; it is not an
+actual 4-GiB RAM consumer. The GPU had several GiB of unused LOCAL budget,
+so a VRAM-only explanation is not supported.
+
+Both diagnostic stderr logs contained **zero `ERROR` lines** and no observed
+GPU-device-removed or OOM crash signature. Warnings were numerous (~717 A,
+~710 B), predominantly known incomplete shader/graphics-pipeline handling.
+The stop reason is the external memory watchdog, not a confirmed renderer
+crash. The log census added measurable VirtualQuery overhead, so this A/B
+cannot serve as a clean FPS benchmark.
+
+### Decisions from this capture
+
+1. **Reject B as a proven RAM fix.** Both runs ran out of available physical
+   memory at essentially the same content-loading transition; a few seconds
+   of delay does not meet the sustained-memory criterion.
+2. **Do not tighten `VICTORY_WINDOW_BUDGET_MB` to 512 or 1024 MiB.** Around
+   2,380 MiB of windows are GPU-list pinned and around 2,276–2,388 MiB are
+   descriptor-pinned. The reference counts are heavily overlapping: a lower
+   soft cap cannot legally evict those windows.
+3. **Prioritize exact owner/fence lifetime and alias-reuse diagnostics.**
+   Roughly 368–380 MiB of overlapping loose-window copies are potential
+   savings *if* existing covered ranges can safely share data without
+   weakening unsized views or descriptor-generation semantics. Tests must
+   prove safety across two lists and a completed GPU fence.
+4. **Inspect the large non-window populations**: resident mapped title
+   pages, process heap segments, large private allocations and write-combined
+   shared GPU buffers. Their owner lifetimes are not resolved by this census.
+5. **Measure starting physical headroom in the next matched hardware run.**
+   The system provided only ~14 GiB before this title's main growth despite
+   having 32 GiB installed. Other applications and OS usage are a potential
+   confounder; do not alter the 2-GiB watchdog or claim that all unavailable
+   memory belongs to the game.
+6. Keep graphical work deferred, preserve GPU fences and `VICTORY_KEEP_FREED`,
+   and avoid aggressive 2-second stale-texture recycling: previous tests
+   produced large reload and recreation churn. The next source change must
+   be selected from measured ownership, not guessed VRAM limits.
