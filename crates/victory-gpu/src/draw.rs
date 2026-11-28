@@ -921,7 +921,25 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
-            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            // A sampled title run reported one disagreeing heap slot. Keep
+            // the cumulative counter and emit only the first occurrence;
+            // this does not change the view or GPU command being recorded.
+            let before = HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+            if before == 0 {
+                // A second check helps distinguish a slot changing during
+                // this pass from a persistent mismatch. It is diagnostic,
+                // not a lock or a correctness guarantee.
+                let rechecked = host.shows(index, &shadow.buffer);
+                tracing::warn!(
+                    index,
+                    frame,
+                    address = format_args!("{address:#x}"),
+                    bytes = len,
+                    ?rechecked,
+                    ?view,
+                    "first view-heap slot/host-copy mismatch (diagnostic only)"
+                );
+            }
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
