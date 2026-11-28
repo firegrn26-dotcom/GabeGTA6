@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard]
 
 permissions:
   contents: read
@@ -86,6 +86,11 @@ jobs:
         run: >-
           cargo test --locked -p victory-gpu --lib
           console_root_arguments_reject_oversized_slots_and_constant_ranges
+          -- --nocapture --test-threads=1
+      - name: CP-02D reject oversized console ABI root input before slicing
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          root_constant_abi_rejects_giant_counts_before_constructing_slices
           -- --nocapture --test-threads=1
       - run: cargo test --workspace --locked
 

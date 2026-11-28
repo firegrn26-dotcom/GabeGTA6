@@ -1662,6 +1662,45 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
+    /// Validate the console ABI's root constant dimensions *before* making
+    /// a slice of caller-owned memory. State::set_constants also checks its
+    /// own bounds, but that is too late for a malicious 32-bit `count`.
+    fn root_words<'a>(slot: u32, count: u32, values: *const u32, offset: u32) -> Option<&'a [u32]> {
+        const MAX_WORDS: u32 = 64;
+        if slot >= MAX_WORDS || offset.checked_add(count).is_none_or(|end| end > MAX_WORDS) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(slot, count, offset, "out-of-range console root constants ignored"));
+            return None;
+        }
+        if values.is_null() && count > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(slot, count, "null console root constant words ignored"));
+            return None;
+        }
+        // Only up to 64 DWORDs reach this legacy host-title memory reader.
+        // A non-null but unreadable pointer remains a separate ABI limitation.
+        Some(items(values, count))
+    }
+
+    #[cfg(test)]
+    mod root_input_tests {
+        use super::root_words;
+
+        #[test]
+        fn root_constant_abi_rejects_giant_counts_before_constructing_slices() {
+            let input = [0x1234u32, 0x5678];
+            assert_eq!(root_words(63, 2, input.as_ptr(), 62), Some(input.as_slice()));
+            let invalid = std::ptr::dangling::<u32>();
+            assert!(root_words(64, 1, invalid, 0).is_none());
+            assert!(root_words(u32::MAX, 1, invalid, 0).is_none());
+            assert!(root_words(0, u32::MAX, invalid, 0).is_none());
+            assert!(root_words(0, 2, invalid, 63).is_none());
+            assert!(root_words(0, 1, invalid, u32::MAX).is_none());
+            assert!(root_words(0, 1, std::ptr::null(), 0).is_none());
+            assert_eq!(root_words(63, 0, std::ptr::null(), 64), Some(&[][..]));
+        }
+    }
+
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         with_state(this, |list, s| s.set_topology(list, topology));
     }
@@ -1716,9 +1755,8 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
-            s.set_constants(true, slot, items(values, count), offset)
-        });
+        let Some(words) = root_words(slot, count, values, offset) else { return };
+        with_state(this, |_, s| s.set_constants(true, slot, words, offset));
     }
     pub(super) extern "system" fn graphics_constants(
         this: This,
@@ -1727,9 +1765,8 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
-            s.set_constants(false, slot, items(values, count), offset)
-        });
+        let Some(words) = root_words(slot, count, values, offset) else { return };
+        with_state(this, |_, s| s.set_constants(false, slot, words, offset));
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
