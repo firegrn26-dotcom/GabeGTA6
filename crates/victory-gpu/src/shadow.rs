@@ -5990,12 +5990,6 @@ mod window_tests {
         assert!(map.is_empty());
     }
 
-    /// GPU validation for CP-02I: a whole 4-MiB copy holds two named
-    /// 1-MiB views. A shader-visible SRV slot is rebound to a different
-    /// complete copy *after* the first GPU fence. Both phases write through
-    /// a shader-visible UAV slot and must survive a second command list.
-    ///
-
     /// Parallel CPU preparation writes to DISJOINT descriptor slots. Two
     /// independently recorded GPU lists then use those slots after the
     /// title window registry has released its alias names and Arc owners.
@@ -6095,24 +6089,24 @@ void main() {
         }
         .expect("parallel compute PSO");
 
-        fn record(
+        struct Recording {
             device: ID3D12Device,
             heap: Arc<HostHeap>,
             root: ID3D12RootSignature,
             pso: ID3D12PipelineState,
-            first: ID3D12Resource,
-            first_offset: u64,
-            second: ID3D12Resource,
-            second_offset: u64,
-            output: ID3D12Resource,
+            first: (ID3D12Resource, u64),
+            second: (ID3D12Resource, u64),
+            output: (ID3D12Resource, u64),
             slot: u32,
-            output_offset: u64,
-        ) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+        }
+
+        fn record(input: Recording) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+            let Recording { device, heap, root, pso, first, second, output, slot } = input;
             // Each thread owns an independent triple of descriptor slots
             // and an independent allocator/list.
-            heap.raw_at(slot, &first, first_offset, 4);
-            heap.raw_at(slot + 1, &second, second_offset, 4);
-            heap.raw_uav_at(slot + 2, &output, output_offset, 8);
+            heap.raw_at(slot, &first.0, first.1, 4);
+            heap.raw_at(slot + 1, &second.0, second.1, 4);
+            heap.raw_uav_at(slot + 2, &output.0, output.1, 8);
             let allocator: ID3D12CommandAllocator =
                 unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
                     .expect("parallel command allocator");
@@ -6142,14 +6136,16 @@ void main() {
             let (out_a, out_b) = (output.clone(), output.clone());
             let (a1, b1) = (alias_a.buffer.clone(), alias_b.buffer.clone());
             let (a2, b2) = (alias_a.buffer.clone(), alias_b.buffer.clone());
-            let left = scope.spawn(move || record(
-                device_a, heap_a, root_a, pso_a, a1, offset_a,
-                b1, offset_b, out_a, 0, 0,
-            ));
-            let right = scope.spawn(move || record(
-                device_b, heap_b, root_b, pso_b, b2, offset_b,
-                a2, offset_a, out_b, 3, 16,
-            ));
+            let left = scope.spawn(move || record(Recording {
+                device: device_a, heap: heap_a, root: root_a, pso: pso_a,
+                first: (a1, offset_a), second: (b1, offset_b),
+                output: (out_a, 0), slot: 0,
+            }));
+            let right = scope.spawn(move || record(Recording {
+                device: device_b, heap: heap_b, root: root_b, pso: pso_b,
+                first: (b2, offset_b), second: (a2, offset_a),
+                output: (out_b, 16), slot: 3,
+            }));
             (left.join().expect("first recording thread"), right.join().expect("second recording thread"))
         });
         for (slot, resource) in [(0, &alias_a.buffer), (1, &alias_b.buffer), (3, &alias_b.buffer), (4, &alias_a.buffer)] {
@@ -6226,6 +6222,11 @@ void main() {
         assert!(heap.shows_none(0));
     }
 
+    /// GPU validation for CP-02I: a whole 4-MiB copy holds two named
+    /// 1-MiB views. A shader-visible SRV slot is rebound to a different
+    /// complete copy *after* the first GPU fence. Both phases write through
+    /// a shader-visible UAV slot and must survive a second command list.
+    ///
     /// Do not rewrite a descriptor while its earlier command list is in
     /// flight: D3D12 does not guarantee what such a list would read.
     #[cfg(feature = "diagnostics")]
