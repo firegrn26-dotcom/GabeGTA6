@@ -3034,6 +3034,15 @@ fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
     out
 }
 
+/// How many bytes of evictable windows fit in the total loose-window budget.
+/// GPU lists, descriptors, and other owners keep pinned copies alive; those
+/// copies must count toward the cap even though sweeping cannot release them.
+/// Otherwise a 2-GiB cap could retain another 2 GiB of idle windows *on top*
+/// of, say, 3 GiB of pinned windows and still appear satisfied.
+fn evictable_window_budget(total_unique: u64, evictable_unique: u64, budget: u64) -> u64 {
+    budget.saturating_sub(total_unique.saturating_sub(evictable_unique))
+}
+
 /// Kept between sweeps so one sample near a watermark does not toggle the
 /// policy on the next submission.
 static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
@@ -3113,7 +3122,18 @@ pub(crate) fn let_go_idle() {
                 .iter()
                 .map(|(used, _, id, len)| (*used, *len, *id))
                 .collect();
-            window_victims(&entries, keep)
+            // The optional budget applies to ALL unique loose-window copies,
+            // not just the copies we are currently allowed to evict. This
+            // extra scan runs only under the opt-in cap in Watch/High bands;
+            // the uncapped fast path is unchanged.
+            let mut seen = std::collections::HashSet::new();
+            let total_unique = map.values()
+                .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+                .fold(0u64, |bytes, s| bytes.saturating_add(s.len));
+            let evictable_unique = entries.iter()
+                .fold(0u64, |bytes, &(_, len, _)| bytes.saturating_add(len));
+            let eligible_keep = evictable_window_budget(total_unique, evictable_unique, keep);
+            window_victims(&entries, eligible_keep)
         };
         let mut gone = Vec::new();
         for i in victims {
@@ -6617,6 +6637,23 @@ void main() {
         // Without dedupe both would be picked to reach a 40 MiB cap.
         let entries = [(1u64, 30 * M, 7usize), (2, 30 * M, 7), (3, 20 * M, 8)];
         assert_eq!(window_victims(&entries, 40 * M), vec![0]);
+    }
+
+    #[test]
+    fn window_budget_reserves_space_for_pinned_gpu_windows() {
+        const M: u64 = 1 << 20;
+        // The 30 MiB of pinned windows cannot be swept, but it still occupies
+        // the 50 MiB total budget. Only 20 MiB of the eligible 60 MiB fits.
+        let entries = [(1u64, 10 * M, 1usize), (2, 20 * M, 2), (3, 30 * M, 3)];
+        let keep = evictable_window_budget(90 * M, 60 * M, 50 * M);
+        assert_eq!(keep, 20 * M);
+        assert_eq!(window_victims(&entries, keep), vec![0, 1, 2]);
+        // If the pinned copies already exceed the cap, all eligible idle
+        // copies go, but GPU-held copies are never forcibly invalidated.
+        assert_eq!(evictable_window_budget(90 * M, 60 * M, 20 * M), 0);
+        // At low pressure, total usage already fits: do not evict anything.
+        assert_eq!(evictable_window_budget(90 * M, 60 * M, 100 * M), 70 * M);
+        assert!(window_victims(&entries, 70 * M).is_empty());
     }
 
     #[test]
