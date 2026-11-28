@@ -691,6 +691,15 @@ void main() {
             let turn = warp_turn();
             // SAFETY: plain DXGI query and D3D12 test harness setup.
             unsafe {
+                if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
+                    // This stand-alone harness does not initialize host.rs,
+                    // whose debug-layer switch is separate. Enable validation
+                    // here before creating the device when CI requests it.
+                    let mut debug: Option<ID3D12Debug> = None;
+                    D3D12GetDebugInterface(&mut debug)
+                        .expect("CI requested the D3D12 debug layer, but it is unavailable");
+                    debug.expect("D3D12 debug interface is absent").EnableDebugLayer();
+                }
                 let factory: IDXGIFactory4 =
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
                 let adapter: IDXGIAdapter = if software {
