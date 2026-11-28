@@ -39,3 +39,13 @@ failed for `count=1` after `count=0` passed (`0` worker hits, expected `2`).
 This is evidence of an issue with that control setup or visibility, **not**
 proof that a correct D3D12 UPLOAD control also fails. The revised case must
 pass Windows CI independently before it can be reported as verified.
+
+On [CI #46086933745](https://github.com/firegrn26-dotcom/GabeGTA6/actions/runs/46086933745)
+the UPLOAD-control process terminated without an assertion/panic with
+**exit code 2173** while the previously missing D3D12 debug layer was
+explicitly enabled. This does **not** validate the UPLOAD count cases.
+The CPU control is therefore retained as a clearly **ignored, opt-in**
+reproducer, alongside both unresolved GPU-generated cases. The main
+Windows CI continues to require existing confirmed translated PS/mesh,
+compute/graphics descriptor, root bounds, ABI input-guard and workspace
+regressions; no new indirect count semantics are marked as passing.

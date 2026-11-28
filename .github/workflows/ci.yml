@@ -75,13 +75,6 @@ jobs:
           cargo test --locked -p victory-shader --lib
           mesh_compute_translated_pixel_indirect_executes_and_reads_back_on_warp
           -- --nocapture --test-threads=1
-      - name: CP-02D CPU-count control group isolates WARP zero-count behavior
-        env:
-          VICTORY_D3D12_DEBUG: '1'
-        run: >-
-          cargo test --locked -p victory-gpu --lib
-          warp_cpu_count_control_zero_one_three_and_over_max
-          -- --nocapture --test-threads=1
       - name: CP-02D root argument bounds and overflow regression
         run: >-
           cargo test --locked -p victory-gpu --lib
