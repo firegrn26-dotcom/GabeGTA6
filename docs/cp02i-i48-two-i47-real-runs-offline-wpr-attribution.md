@@ -1,0 +1,156 @@
+# CP-02I I4.8 — two I4.7 GTX 1080 Ti runs and offline heap attribution
+
+Date: 2026-11-29. Parent: `diag-cp02i-i47-one-command-wpr`.
+Experimental branch: `diag-cp02i-i48-offline-heap-report`.
+Work order: **RAM and boot stability first; graphics later**.
+
+## Actual I4.7 results (not simulated)
+
+The owner supplied two different `I47-shareable-logs.zip` archives,
+not duplicates. The archive first-boot stamps identify the two runs:
+
+| Measure | Normal one-command | One-command `-Wpr` |
+|---|---:|---:|
+| First-boot stamp, local | `20261129-010459` | `20261129-010844` |
+| Host SHA256 | `855A7845EFEF44143DBDC7914FCB422FDA0B619C99D7631D1E4621CE3FA75F77` | same |
+| Last CSV sample since launch | 56 s | 67 s |
+| Process private bytes at last sample | 25.09 GiB | 23.09 GiB |
+| Working set at last sample | 23.35 GiB | 21.83 GiB |
+| Free physical RAM at last sample | **0.02 GiB** (~20 MiB) | **0.33 GiB** (~338 MiB) |
+| Game exit reason from console | watchdog-killed, free RAM below 500 MiB | same |
+| WPR / heap ETL | Not requested | WPR started before game, ETL saved |
+
+On the normal run, private memory held near 6.56 GiB from t~9 to t24,
+reached 7.10 GiB at t31, **14.36 GiB at t35**, 19.26 GiB at t40,
+and 25.09 GiB at t56. With WPR overhead, it was near 6.3–6.7 GiB
+through t35, reached 10.76 GiB at t43, **14.82 GiB at t45**,
+and 23.09 GiB at t67. These are **not frame-time- or boot-time-matched
+A/B benchmarks**; tracing overhead and prior system loads differ.
+Neither test demonstrates lower memory consumption. The 500-MiB free-RAM
+watchdog is a *sampling-based stop request*, not a per-process allocation
+cap or a guarantee of Windows safety. Free memory fell below the threshold
+between 1-second polls in both runs.
+
+### Memory-map evidence during the growth
+
+Memory maps are periodic **snapshots before termination**, not exact
+measurements at the last CSV sample. All figures below are MiB.
+
+| Diagnostic snapshot | Process default-heap segments, private / resident | Guest mapped page views, mapped / resident | Other private >=1 MiB, private / resident | GPU write-combined buffers, mapped / resident |
+|---|---:|---:|---:|---:|
+| Normal 22:05:21Z, stable | 774 / 765 | 2218 / 571 | 672 / 640 | 2081 / 525 |
+| Normal 22:05:31Z, growth begins | 1184 / 1172 | 4938 / 2344 | 702 / 666 | 3982 / 801 |
+| Normal 22:05:44Z, heavy pressure | **7638 / 7531** | 5323 / 3702 | **2490 / 2435** | 6344 / 1860 |
+| WPR 22:09:18Z, stable | 1003 / 992 | 2388 / 712 | 687 / 660 | 2014 / 395 |
+| WPR 22:09:31Z, growth | 2162 / 2135 | 5682 / 4077 | 2307 / 2257 | 6089 / 1456 |
+| WPR 22:09:43Z, heavy pressure | **5858 / 5779** | 5492 / 3891 | **2514 / 2454** | 6287 / 1568 |
+
+**Most actionable new finding:** the heuristic default Windows process
+heap population rose from roughly 0.75 GiB to **7.64 GiB** during the
+normal run, contemporaneous with RAM exhaustion. That is evidence of
+substantial native heap allocation/retention, **not evidence of which
+library calls `HeapAlloc`** or whether the allocations are temporary,
+fragmented or permanently leaked. The Windows page mappings and other
+private allocations also expand sharply; an exclusive heap fix alone
+may not account for the entire private-memory increase. VirtualQuery
+categories and owner counters describe overlapping populations; **do
+not sum them as disjoint memory consumers**.
+
+Near pressure in the WPR run, the I4.2 census counted **607 backings /
+2628 MiB with both external COM and Arc owners**, plus only small
+map-only/COM-only/Arc-only groups. These hold the GPU window copies
+until their consumers retire. The I3 2048-MiB budget is an *optional CPU
+window policy*, not an overall process memory cap. The Rust heap
+diagnostic reported about **1074 MiB** at the same snapshot; it does
+not explain the much larger native process heap. The I4 DirectStorage
+intermediate census reached 0 MiB at the final samples; this does not
+support DirectStorage intermediates as the dominating ongoing source.
+
+## The WPR trace is real and worth analyzing
+
+The I4.7 `-Wpr` console and `I45-trace-summary.txt` agree:
+
+- The game started after WPR recording was ready: **True**.
+- Heap recording lasted **55.3 seconds** and then stopped on the
+  *recorder's* **below-5-GiB-free-disk safety margin**.
+- The **separate game** continued and eventually tripped the owner's
+  **500-MiB free-physical-RAM watchdog**.
+- `IFEO heap tracing disabled successfully: True`.
+- `ETL saved successfully: True`.
+- The `I47-recorder-stop.txt` attachment is only the controller's stop
+  marker, not the ETL or its allocation-stack report.
+
+Existing ETL, retained **only on the owner's PC**:
+
+```text
+C:\Users\FireGreen\Downloads\GabeGTA6-I47-windows\GabeGTA6-I47-windows\logs\I47-20261129-010840\wpr-heap\I45-heap-allocation-stacks.etl
+```
+
+The uploaded shareable ZIP **does not contain the ETL**. We cannot
+honestly attribute native heap allocations to guest runtime, NVIDIA,
+D3D12, CRT, texture staging or another component without using the
+allocation call stacks from this ETL. The existing trace covers at least
+the initial memory growth; repeating a multi-gigabyte WPR recording is
+not justified yet. The recorder's disk check was triggered while running,
+not evidence of today's remaining disk space after WPR finalized files.
+
+## I4.8 offline export: one command, zero game runs
+
+The new `scripts/i48-offline-heap-report-1080ti.ps1` **only reads the
+existing ETL**, locates Microsoft `xperf.exe` (which may require the
+Windows Performance Toolkit), and writes two bounded text reports:
+
+1. Top outstanding heap allocations grouped by module/image.
+2. Top outstanding allocations grouped by allocation call stack.
+
+It produces a small ZIP of reports and manifest; it does **not** copy the
+raw ETL. It never starts WPR, launches the game, prompts for admin, sets
+IFEO flags or modifies the original trace. The script refuses to
+overwrite an existing report directory and requires 5 GiB free disk on
+the report drive. By default symbol downloads are disabled; the
+optional `-Symbols` requests symbol decoding only if justified.
+
+Microsoft's documented Xperf command form is `xperf -i trace.etl -o
+report.txt -a heap -stacks -top 25`; the `-image` action is also
+documented. Xperf may process large heap traces slowly, and a newer
+Windows Toolkit may report unsupported options or missing stack data;
+the resulting text must be inspected before treating it as valid.
+
+```powershell
+$root = 'C:\Users\FireGreen\Downloads\GabeGTA6-I48-windows\GabeGTA6-I48-windows'
+$etl = 'C:\Users\FireGreen\Downloads\GabeGTA6-I47-windows\GabeGTA6-I47-windows\logs\I47-20261129-010840\wpr-heap\I45-heap-allocation-stacks.etl'
+
+# Safe check, no ETL analysis:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\scripts\i48-offline-heap-report-1080ti.ps1" -SelfTest
+
+# One offline export; NO game:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\scripts\i48-offline-heap-report-1080ti.ps1" -TracePath "$etl"
+```
+
+If the Windows Performance Toolkit is not installed and `xperf.exe`
+cannot be found, the script **stops without making reports** and
+indicates where to obtain it from Microsoft. Do not confuse the built-in
+`wpr.exe` with the separately installed Xperf/WPA tools. If the disk is
+still short, move files or free sufficient space with the owner's
+direction; **do not delete trace history automatically**.
+
+Sources:
+
+- [Microsoft Xperf Actions](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/xperf-actions)
+- [Microsoft sample heap actions](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/xperf/sample-heap-actions)
+- [Microsoft heap actions and outstanding allocation definitions](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/xperf/using-actions-to-analyze-process-heap-data)
+- [Microsoft WPR/WPA heap workflow](https://learn.microsoft.com/en-us/troubleshoot/windows-server/support-tools/support-tools-xperf-wpa-wpr)
+
+## Next engineering decision gate
+
+1. Obtain and inspect `I48-shareable-heap-report.zip` from the existing
+   55.3-second WPR trace, **without** starting the game.
+2. If the top outstanding allocations show stable stacks and a specific
+   host-owned callsite, implement a narrowly scoped opt-in lifecycle or
+   allocator fix with unit and WARP regression tests.
+3. Build on Windows CI, deliver a one-command 500-MiB-guarded A/B
+   package, measure private memory and progress, and keep graphics
+   quality unchanged until memory is stable.
+
+The current evidence does not yet justify freeing GPU resources while
+fences are outstanding or blaming a specific driver/module.
