@@ -22,6 +22,8 @@
 # summary to the I4.3 maps; other DLL/driver heaps are not enumerated.
 # CP-02I I4.5 -WprTraceGuard is for a separate, non-admin game launch while
 # an admin terminal records WPR Heap.
+# CP-02I I4.9 -DredFaults: compare DRED page-fault-only vs historical
+# auto-breadcrumbs light mode, without changing any RAM watchdog setting.
 # CP-02I I4.6: user-requested universal 500-MiB free-RAM watchdog for every
 # bounded first-boot test profile. Danger: it is not a reliable OS reserve.
 # Example:
@@ -40,6 +42,7 @@ param(
     [switch]$PressureMap,
     [switch]$HeapBoundary,
     [switch]$WprTraceGuard,
+    [switch]$DredFaults,
     [ValidateRange(0, 8192)][int]$WindowBudgetMB = 0,
     [ValidateRange(30, 900)][int]$MaxSeconds = 180,
     [string]$LogDir = ''
@@ -61,6 +64,7 @@ function New-Cp02eLaunchOptions {
         [bool]$Pressure = $false,
         [bool]$Heap = $false,
         [bool]$TraceGuard = $false,
+        [bool]$DredFaults = $false,
         [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
@@ -88,6 +92,7 @@ function New-Cp02eLaunchOptions {
             VICTORY_XMEM_TRACE = '1'
         }
     }
+    if ($DredFaults) { $options.More.VICTORY_D3D12_DRED = 'faults' }
     if (-not $FastMode) { $options.Safe = $true }
     if ($BudgetMB -gt 0) {
         # Keep this in -More: the lower-level launcher resets inherited
@@ -153,6 +158,7 @@ if ($SelfTest) {
     $pressureOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -Pressure $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $heapOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -Pressure $true -Heap $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $traceOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -TraceGuard $true -TargetExe 'X:\fixture.exe' -Seconds 60 -DiagnosticsDir 'X:\logs'
+    $faultsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -TargetExe 'X:\fixture.exe' -Seconds 180 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
@@ -160,6 +166,18 @@ if ($SelfTest) {
         if ([math]::Abs($options.MinFreeGB - $expectedMinFreeGB) -gt 0.0000001 -or
             $options.GuardPollSeconds -ne 1) {
             throw 'CP-02I I4.6 all bounded first-boot test profiles must use exactly 500 MiB and 1-second polling.'
+        }
+    }
+    if ($safeOptions.More.VICTORY_D3D12_DRED -ne 'light' -or
+        $faultsOptions.More.VICTORY_D3D12_DRED -ne 'faults' -or
+        $faultsOptions.MinFreeGB -ne $safeOptions.MinFreeGB -or
+        $faultsOptions.GuardPollSeconds -ne 1 -or
+        $faultsOptions.More.Count -ne $safeOptions.More.Count) {
+        throw 'I4.9 DRED A/B must change only breadcrumbs, keeping the historical 500 MiB guard.'
+    }
+    foreach ($key in $safeOptions.More.Keys) {
+        if ($key -ne 'VICTORY_D3D12_DRED' -and $faultsOptions.More[$key] -ne $safeOptions.More[$key]) {
+            throw "I4.9 DRED A/B unexpectedly changed $key"
         }
     }
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
@@ -318,6 +336,7 @@ $metadata = @(
     "I4.3 pressure-triggered VirtualQuery census: $([bool]$PressureMap)",
     "I4.4 default process heap boundary: $([bool]$HeapBoundary)",
     "I4.5 opt-in WPR trace safety guard: $([bool]$WprTraceGuard)",
+    "I4.9 DRED mode: $(if ($DredFaults) { 'faults (auto-breadcrumbs forced OFF)' } else { 'light (auto-breadcrumbs ON)' })",
     'I4.6 free-RAM watchdog limit (MiB): 500 (all bounded test modes)',
     'I4.6 free-RAM watchdog poll interval (seconds): 1',
     "GPU cache: $env:VICTORY_CACHE_DIR",
@@ -422,6 +441,9 @@ if ($PressureMap) {
 if ($HeapBoundary) {
     Write-Warning 'CP-02I I4.4: read-only HeapSummary of the default Windows process heap; other private heaps/driver allocations are NOT classified. A summary may temporarily block heap allocation; no memory will be freed.'
 }
+if ($DredFaults) {
+    Write-Warning 'CP-02I I4.9 A/B: DRED auto-breadcrumbs forced off; GPU page-fault reporting remains on. Compare against the light-mode baseline; this is not proven to save RAM yet.'
+}
 if ($WprTraceGuard) {
     Write-Warning 'CP-02I I4.5 WPR: the game watchdog is 500 MiB/1 s, but the separate elevated WPR recorder still stops tracing at under 6 GiB free RAM. This is not an FPS benchmark.'
 }
@@ -435,13 +457,14 @@ if ($OwnerCensus) { $mode += ' + I4.2 window-owner census' }
 if ($PressureMap) { $mode += ' + I4.3 pressure memory map' }
 if ($HeapBoundary) { $mode += ' + I4.4 default heap boundary' }
 if ($WprTraceGuard) { $mode += ' + I4.5 WPR capture' }
+if ($DredFaults) { $mode += ' + I4.9 DRED faults-only' } else { $mode += ' + DRED light' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
 $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch

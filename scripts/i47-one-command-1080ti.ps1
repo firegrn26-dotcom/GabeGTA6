@@ -6,6 +6,7 @@ param(
     [switch]$SelfTest,
     [string]$GameExe,
     [switch]$Wpr,
+    [switch]$DredFaults,
     [ValidateRange(30, 90)][int]$MaxSeconds = 90,
     [string]$LogDir = ''
 )
@@ -16,7 +17,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe) { throw 'I4.7 SelfTest must not request a game or WPR.' }
+    if ($Wpr -or $GameExe -or $DredFaults) { throw 'I4.7 SelfTest must not request a game, WPR or DRED experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -68,6 +69,7 @@ try {
 
     Write-Host "I4.7 bounded diagnostic: game only in this NON-ADMIN console; host $hostExe"
     Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
+    Write-Host "I4.9 DRED A/B mode: $(if ($DredFaults) { 'faults-only (no auto-breadcrumbs)' } else { 'light (historical auto-breadcrumbs)' })" 
     Write-Host "Logs: $LogDir"
 
     $launch = @{
@@ -78,6 +80,8 @@ try {
         MaxSeconds = $MaxSeconds
         LogDir = $gameLogs
     }
+
+    if ($DredFaults) { $launch.DredFaults = $true }
 
     if ($Wpr) {
         if (-not (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {

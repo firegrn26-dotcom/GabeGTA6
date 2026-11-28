@@ -992,7 +992,13 @@ fn create() -> windows::core::Result<Host> {
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
             {
-                if dred_on() || dred_light() {
+                // I4.9: keep GPU page-fault diagnostics, but explicitly turn
+                // off auto-breadcrumbs for the low-overhead "faults" A/B arm.
+                // Leaving them system-controlled can enable breadcrumbs again
+                // after Windows detects prior GPU instability.
+                if dred_faults() {
+                    dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_OFF);
+                } else {
                     dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 }
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
