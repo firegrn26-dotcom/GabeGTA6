@@ -5990,6 +5990,201 @@ mod window_tests {
         assert!(map.is_empty());
     }
 
+    /// GPU validation for CP-02I: a whole 4-MiB copy holds two named
+    /// 1-MiB views. A shader-visible SRV slot is rebound to a different
+    /// complete copy *after* the first GPU fence. Both phases write through
+    /// a shader-visible UAV slot and must survive a second command list.
+    ///
+    /// Do not rewrite a descriptor while its earlier command list is in
+    /// flight: D3D12 does not guarantee what such a list would read.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run explicitly on Windows WARP with the 1-MiB window grid"]
+    fn aliased_windows_srv_uav_rebind_after_gpu_fence_on_warp() {
+        use super::{LOOSE, find, window, window_aliases};
+        use crate::descriptor::host::HostHeap;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        const M: usize = 1 << 20;
+        assert_eq!(window(), M as u64, "1-MiB window grid required");
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("VICTORY_CARD_WINDOWS_MB").as_deref(), Ok("0"));
+        let host = crate::host::host().expect("WARP device");
+        let device = &host.device;
+        let heap = HostHeap::new(false, 2).expect("host shader-visible SRV/UAV heap");
+
+        let mut title = vec![0u8; 16 * M];
+        let origin = title.as_ptr() as usize;
+        let cell = origin.next_multiple_of(super::WINDOW as usize);
+        assert!(cell + 2 * super::WINDOW as usize <= origin + title.len());
+        let (a, b) = (cell + M + 0x1000, cell + 5 * M + 0x1000);
+        let (value_a, value_b) = (0x12ab_34cdu32, 0x56ef_7890u32);
+        title[a - origin..a - origin + 4].copy_from_slice(&value_a.to_le_bytes());
+        title[b - origin..b - origin + 4].copy_from_slice(&value_b.to_le_bytes());
+
+        let full_a = find(cell as u64 + 0x1000, 1).expect("first 4-MiB copy");
+        let alias_a = find(a as u64, 256).expect("first 1-MiB alias");
+        let full_b = find(cell as u64 + super::WINDOW + 0x1000, 1).expect("second 4-MiB copy");
+        let alias_b = find(b as u64, 256).expect("second 1-MiB alias");
+        assert!(Arc::ptr_eq(&full_a, &alias_a));
+        assert!(Arc::ptr_eq(&full_b, &alias_b));
+        assert!(!Arc::ptr_eq(&full_a, &full_b));
+        assert!(window_aliases()[0] >= 2);
+        full_a.update(a, 4);
+        full_b.update(b, 4);
+
+        let mut output: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut output,
+            )
+        }
+        .expect("WARP UAV output");
+        let output = output.expect("output resource");
+        let back = host.read_back_buffer(8).expect("WARP readback");
+        heap.raw_at(0, &alias_a.buffer, a as u64 - full_a.start, 4);
+        heap.raw_uav_at(1, &output, 0, 4);
+        assert_eq!(heap.shows(0, &alias_a.buffer), Some(true));
+        assert_eq!(heap.shows(1, &output), Some(true));
+
+        const READ_SRV_WRITE_UAV: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0))"
+ByteAddressBuffer source : register(t0);
+RWByteAddressBuffer result : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { result.Store(0, source.Load(0)); }
+"#;
+        let shader = crate::host::compile(
+            READ_SRV_WRITE_UAV,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .expect("compile SRV-to-UAV shader");
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &shader) }
+            .expect("root signature");
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: shader.as_ptr().cast(),
+                    BytecodeLength: shader.len(),
+                },
+                ..Default::default()
+            })
+        }
+        .expect("compute pipeline");
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .expect("WARP fence");
+
+        let allocator_a: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .expect("first allocator");
+        let list_a: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator_a, None)
+        }
+        .expect("first command list");
+        unsafe {
+            list_a.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list_a.SetComputeRootSignature(&root);
+            list_a.SetPipelineState(&pso);
+            list_a.SetComputeRootDescriptorTable(0, heap.gpu_handle(0));
+            list_a.SetComputeRootDescriptorTable(1, heap.gpu_handle(1));
+            list_a.Dispatch(1, 1, 1);
+            list_a.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list_a.CopyBufferRegion(&back, 0, &output, 0, 4);
+            list_a.Close().expect("close first list");
+            host.queue().ExecuteCommandLists(&[Some(list_a.cast::<ID3D12CommandList>().expect("first list interface"))]);
+            host.queue().Signal(&fence, 1).expect("first GPU fence");
+            let started = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "first WARP fence timeout");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        // Rebind the same SRV/UAV slot indices only after the GPU finished
+        // using their old descriptor bytes. The new SRV is in another cell.
+        heap.raw_at(0, &alias_b.buffer, b as u64 - full_b.start, 4);
+        heap.raw_uav_at(1, &output, 16, 4);
+        assert_eq!(heap.shows(0, &alias_a.buffer), Some(false));
+        assert_eq!(heap.shows(0, &alias_b.buffer), Some(true));
+        assert_eq!(heap.shows(1, &output), Some(true));
+
+        let allocator_b: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .expect("second allocator");
+        let list_b: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator_b, None)
+        }
+        .expect("second command list");
+        unsafe {
+            list_b.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list_b.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list_b.SetComputeRootSignature(&root);
+            list_b.SetPipelineState(&pso);
+            list_b.SetComputeRootDescriptorTable(0, heap.gpu_handle(0));
+            list_b.SetComputeRootDescriptorTable(1, heap.gpu_handle(1));
+            list_b.Dispatch(1, 1, 1);
+            list_b.ResourceBarrier(&[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list_b.CopyBufferRegion(&back, 4, &output, 16, 4);
+            list_b.Close().expect("close second list");
+            host.queue().ExecuteCommandLists(&[Some(list_b.cast::<ID3D12CommandList>().expect("second list interface"))]);
+            host.queue().Signal(&fence, 2).expect("second GPU fence");
+            let started = std::time::Instant::now();
+            while fence.GetCompletedValue() < 2 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "second WARP fence timeout");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("map WARP readback");
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 8);
+            assert_eq!(&bytes[..4], &value_a.to_le_bytes(), "first list read old aliased SRV");
+            assert_eq!(&bytes[4..8], &value_b.to_le_bytes(), "second list read new aliased SRV");
+            back.Unmap(0, None);
+        }
+
+        // Both command lists are fenced. Remove only the names we created.
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        for key in [
+            (cell as u64, super::WINDOW),
+            (cell as u64 + M as u64, M as u64),
+            (cell as u64 + super::WINDOW, super::WINDOW),
+            (cell as u64 + super::WINDOW + M as u64, M as u64),
+        ] {
+            assert!(map.remove(&key).is_some(), "every alias key must exist");
+        }
+        super::LIVE_WINDOW_ALIASES.fetch_sub(2, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Dedicated Windows CI process: make real WARP D3D12 resources through
     /// `find`, use both descriptor addresses, and read GPU bytes back. The
     /// 1-MiB setting and software adapter have process-global OnceLocks,
