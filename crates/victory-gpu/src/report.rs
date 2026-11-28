@@ -145,18 +145,6 @@ fn gpu_upload_heap_line(supported: Option<bool>) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::gpu_upload_heap_line;
-
-    #[test]
-    fn cpu_mapped_vram_report_fails_closed() {
-        assert!(gpu_upload_heap_line(Some(true)).ends_with("yes"));
-        assert!(gpu_upload_heap_line(Some(false)).ends_with("no"));
-        assert!(gpu_upload_heap_line(None).contains("feature query failed"));
-    }
-}
-
 /// The runtime-selected adapter's widest wave and whether it runs mesh shaders, for
 /// translating ahead of a run (`victory shaders`, `translate --warm`) as the
 /// run will (the translation, and its cache key, depend on both).
@@ -235,5 +223,17 @@ pub fn translate_as_host(wave: Option<u32>) -> String {
             "no selected D3D12 device: {}; translating with the defaults",
             selected.err().map_or_else(|| "feature query failed".into(), |e| e.to_string())
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gpu_upload_heap_line;
+
+    #[test]
+    fn cpu_mapped_vram_report_fails_closed() {
+        assert!(gpu_upload_heap_line(Some(true)).ends_with("yes"));
+        assert!(gpu_upload_heap_line(Some(false)).ends_with("no"));
+        assert!(gpu_upload_heap_line(None).contains("feature query failed"));
     }
 }
