@@ -6,7 +6,8 @@ param(
     [string]$TracePath = '',
     [string]$ReportDir = '',
     [ValidateRange(1, 100)][int]$Top = 30,
-    # Optional. Xperf may need symbol files / network access if requested.
+    # Compatibility with the first I4.8 build. Heap reports now ALWAYS
+    # require -symbols on the owner's Xperf; this switch is a no-op.
     [switch]$Symbols
 )
 $ErrorActionPreference = 'Stop'
@@ -36,6 +37,22 @@ function Get-I48HeapGroupingSwitch {
     return '-stacks'
 }
 
+function Get-I48HeapCommandArguments {
+    param(
+        [string]$Trace,
+        [string]$Output,
+        [ValidateSet('Images', 'Stacks')][string]$View,
+        [int]$Count
+    )
+    # The real 2026 Windows Performance Toolkit insists on -symbols for
+    # both -images and -stacks. Without it, it decodes ETL but then fails.
+    return @(
+        '-i', $Trace, '-o', $Output, '-symbols',
+        '-a', 'heap', (Get-I48HeapGroupingSwitch -View $View),
+        '-top', [string]$Count
+    )
+}
+
 if ($SelfTest) {
     if ($TracePath -or $ReportDir -or $Symbols -or $Top -ne 30) {
         throw 'I4.8 SelfTest cannot be combined with report arguments.'
@@ -47,9 +64,12 @@ if ($SelfTest) {
     if ((Find-I48Xperf) -and -not (Test-Path -LiteralPath (Find-I48Xperf) -PathType Leaf)) {
         throw 'I4.8 Xperf resolver returned a missing file.'
     }
-    if ((Get-I48HeapGroupingSwitch -View Images) -ne '-images' -or
-        (Get-I48HeapGroupingSwitch -View Stacks) -ne '-stacks') {
-        throw 'I4.8 Xperf heap grouping argument regression.'
+    $imageArgs = @(Get-I48HeapCommandArguments -Trace 'sample.etl' -Output 'images.txt' -View Images -Count 30)
+    $stackArgs = @(Get-I48HeapCommandArguments -Trace 'sample.etl' -Output 'stacks.txt' -View Stacks -Count 30)
+    if ($imageArgs -notcontains '-images' -or $imageArgs -notcontains '-symbols' -or
+        $stackArgs -notcontains '-stacks' -or $stackArgs -notcontains '-symbols' -or
+        $imageArgs -contains '-image') {
+        throw 'I4.8 Xperf -images/-stacks/-symbols argument regression.'
     }
     Write-Host 'CP-02I I4.8 PS5.1 self-test PASS (no ETL parsed, game, UAC, WPR or IFEO changes)'
     return
@@ -94,24 +114,18 @@ Write-Host "ETL size: $([math]::Round($traceSize / 1GB, 2)) GiB"
 Write-Host "Xperf: $xperf"
 Write-Host "Report directory: $fullReportDir"
 Write-Host 'No game will be launched and WPR will not be started.'
-if (-not $Symbols) {
-    Write-Host 'Symbol decoding is off: addresses/modules may appear in place of function names. Add -Symbols if needed.'
-}
+Write-Host 'Symbol decoding is required by Xperf and enabled; configured symbol sources may be contacted.'
 
 try {
     # First group by image/module; then retain the 30 (configurable) largest
     # outstanding allocation stacks. These actions are documented by Microsoft:
     # https://learn.microsoft.com/en-us/previous-versions/windows/desktop/xperf/sample-heap-actions
-    $argsImage = @('-i', $trace, '-o', $imageReport)
-    if ($Symbols) { $argsImage += '-symbols' }
-    $argsImage += @('-a', 'heap', (Get-I48HeapGroupingSwitch -View Images), '-top', [string]$Top)
+    $argsImage = @(Get-I48HeapCommandArguments -Trace $trace -Output $imageReport -View Images -Count $Top)
     Write-Host 'Xperf phase 1/2: heap outstanding bytes by image...'
     & $xperf @argsImage
     if ($LASTEXITCODE -ne 0) { throw "Xperf heap image report failed (exit $LASTEXITCODE)." }
 
-    $argsStacks = @('-i', $trace, '-o', $stackReport)
-    if ($Symbols) { $argsStacks += '-symbols' }
-    $argsStacks += @('-a', 'heap', (Get-I48HeapGroupingSwitch -View Stacks), '-top', [string]$Top)
+    $argsStacks = @(Get-I48HeapCommandArguments -Trace $trace -Output $stackReport -View Stacks -Count $Top)
     Write-Host 'Xperf phase 2/2: heap outstanding bytes by allocation stack...'
     & $xperf @argsStacks
     if ($LASTEXITCODE -ne 0) { throw "Xperf heap stack report failed (exit $LASTEXITCODE)." }
@@ -130,7 +144,7 @@ try {
         "ETL SHA256: $((Get-FileHash -LiteralPath $trace -Algorithm SHA256).Hash)",
         "ETL size bytes: $traceSize",
         "Top stacks/images: $Top",
-        "Symbols requested: $Symbols",
+        'Symbol decoding enabled: True (Xperf heap aggregation requires it)',
         "Xperf: $xperf",
         'The original ETL was read only; no WPR recording or game was started.',
         'Module paths, process names, and call-stack addresses may be private; review before sharing.',

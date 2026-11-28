@@ -107,12 +107,16 @@ It produces a small ZIP of reports and manifest; it does **not** copy the
 raw ETL. It never starts WPR, launches the game, prompts for admin, sets
 IFEO flags or modifies the original trace. The script refuses to
 overwrite an existing report directory and requires 5 GiB free disk on
-the report drive. By default symbol downloads are disabled; the
-optional `-Symbols` requests symbol decoding only if justified.
+the report drive. The owner's installed Xperf requires `-symbols` to aggregate heaps, so the
+updated script always enables symbol decoding. Depending on the
+configured symbol path, it may contact symbol servers and spend time
+and disk space resolving symbols. `-Symbols` is retained as a backward-
+compatible no-op switch.
 
 Microsoft's documented Xperf command form is `xperf -i trace.etl -o
-report.txt -a heap -stacks -top 25`; the `-image` action is also
-documented. Xperf may process large heap traces slowly, and a newer
+report.txt -symbols -a heap -stacks -top 25`; older docs mention `-image`,
+but the owner's installed Xperf requires `-images` (plural). Xperf may
+process large heap traces slowly, and a newer
 Windows Toolkit may report unsupported options or missing stack data;
 the resulting text must be inspected before treating it as valid.
 
@@ -227,3 +231,23 @@ Real ETL-to-text extraction still needs to pass on the owner's PC;
 CI's PowerShell self-test cannot validate 2-GiB Windows heap trace
 processing. If another Xperf compatibility issue is reported, prefer
 its installed `-a heap` usage output over legacy online syntax.
+
+### Second local compatibility finding: symbol decoding is mandatory
+
+The owner reran the action with valid `-images`. Xperf completed both
+ETL decoding passes (`[1/2] 100%`, `[2/2] 100%`) but refused to group
+allocations with:
+
+```text
+error: heap: -frames, -stacks or -images requires symbol decoding.
+Please add -symbols to xperf command line.
+```
+
+The first script and the first manual workaround both omitted `-symbols`
+by default. This confirms `-symbols` is **required** for the owner's
+installed toolkit, not an optional enhancement. The I4.8.2 script
+generates both `-images` and `-stacks` command lines with `-symbols`
+automatically; the self-test constructs both without opening an ETL
+and verifies the exact flags. The 2.03-GiB ETL is still intact; no
+game launch or WPR recorder is necessary. Actual heap export remains
+pending real-machine confirmation with these combined flags.
