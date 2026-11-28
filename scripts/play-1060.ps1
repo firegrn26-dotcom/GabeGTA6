@@ -36,7 +36,11 @@ param(
     [switch]$AutoEnter,
     [switch]$Kbm,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    # Only when supplied: first-boot watchdog, file logs and memory sampling.
+    [ValidateRange(0, 1800)][int]$MaxSeconds = 0,
+    [string]$LogDir = '',
+    [ValidateRange(1, 16)][double]$MinFreeGB = 2
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -138,5 +142,63 @@ if ($Shaders.Count -gt 0) {
     return
 }
 $Exe = (Resolve-Path $Exe).Path
-Push-Location $root   # victory.toml is looked for here
-try { & $victory run $Exe --execute --console $console } finally { Pop-Location }
+if ($MaxSeconds -eq 0) {
+    Push-Location $root   # victory.toml is looked for here
+    try { & $victory run $Exe --execute --console $console } finally { Pop-Location }
+    return
+}
+if (-not $LogDir) { throw 'With -MaxSeconds set, a writable -LogDir is required.' }
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$logBase = Join-Path $LogDir "cp02e-first-boot-$stamp"
+$stdoutLog = "$logBase.stdout.log"
+$stderrLog = "$logBase.stderr.log"
+$memoryCsv = "$logBase.memory.csv"
+'seconds,private_gb,free_gb' | Set-Content -LiteralPath $memoryCsv -Encoding Ascii
+Write-Host "CP-02E game output: $stdoutLog"
+Write-Host "CP-02E game errors: $stderrLog"
+Write-Host "CP-02E memory data: $memoryCsv"
+
+# Start-Process is used only for the bounded first launch. Preserve the same
+# environment, console profile and game paths as the regular 1060 launcher.
+# Explicit quotes matter if the game lives under a directory with spaces.
+$arguments = @('run', ('"' + $Exe + '"'), '--execute', '--console', $console)
+$process = Start-Process -FilePath $victory -ArgumentList $arguments -WorkingDirectory $root `
+    -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+$started = Get-Date
+$stopReason = $null
+try {
+    while (-not $process.HasExited) {
+        Start-Sleep -Seconds 3
+        $process.Refresh()
+        if ($process.HasExited) { break }
+        $elapsed = ((Get-Date) - $started).TotalSeconds
+        if ($elapsed -ge $MaxSeconds) {
+            $stopReason = "time limit $MaxSeconds seconds"
+            break
+        }
+        $freeGB = -1.0
+        try {
+            $freeGB = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory * 1KB / 1GB
+        } catch {
+            Write-Warning "Free-RAM query failed: $($_.Exception.Message)"
+        }
+        $privateGB = $process.PrivateMemorySize64 / 1GB
+        [string]::Format([cultureinfo]::InvariantCulture, '{0:F0},{1:F2},{2:F2}',
+            $elapsed, $privateGB, $freeGB) | Add-Content -LiteralPath $memoryCsv -Encoding Ascii
+        if ($freeGB -ge 0 -and $freeGB -lt $MinFreeGB) {
+            $stopReason = "free system memory under $MinFreeGB GiB"
+            break
+        }
+    }
+} finally {
+    $process.Refresh()
+    if (-not $process.HasExited) {
+        Write-Warning "Stopping CP-02E first boot: $stopReason"
+        Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        $process.WaitForExit()
+    }
+}
+$process.Refresh()
+Write-Host "CP-02E exit code: $($process.ExitCode); reason: $stopReason"
+Write-Host "CP-02E logs retained at: $LogDir"

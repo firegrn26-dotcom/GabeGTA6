@@ -1,0 +1,130 @@
+# CP-02E: first GTA VI experimental Windows launch on GTX 1080 Ti.
+# Only uses local game files. No uploads, automatic downloads or admin rights.
+# PowerShell 5.1, Windows 11. Initially uses the conservative Series S/720p
+# Pascal fallback in play-1060.ps1, with bounded runtime and local logs.
+# Example:
+#   .\scripts\first-boot-1080ti.ps1 -GameExe 'D:\MyGame\game_scarlett_master.exe' -Run -ScanExe
+param(
+    [string]$GameExe,
+    [switch]$Run,
+    [switch]$ScanExe,
+    [switch]$SelfTest,
+    [ValidateRange(30, 900)][int]$MaxSeconds = 180,
+    [string]$LogDir = ''
+)
+$ErrorActionPreference = 'Stop'
+$bundle = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$play = Join-Path $PSScriptRoot 'play-1060.ps1'
+$victory = Join-Path $bundle 'target\diag\victory.exe'
+$agility = Join-Path $bundle 'target\diag\D3D12\D3D12Core.dll'
+
+if ($SelfTest) {
+    # CI must run this in Windows PowerShell 5.1, without a GPU or game files.
+    foreach ($path in @($PSCommandPath, $play)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Script missing: $path" }
+        $tokens = $null
+        $errors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+        if ($errors.Count -ne 0) { throw "PowerShell syntax errors in ${path}: $($errors | Out-String)" }
+    }
+    Write-Host 'CP-02E PS5.1 self-test PASS (game execution not attempted)'
+    return
+}
+
+if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) {
+    throw "victory.exe missing: $victory. Extract the complete verified diagnostic ZIP."
+}
+if (-not (Test-Path -LiteralPath $agility -PathType Leaf)) {
+    throw "DirectX Agility SDK missing: $agility. Extract the complete diagnostic ZIP."
+}
+if (-not (Test-Path -LiteralPath $play -PathType Leaf)) { throw "Launcher missing: $play" }
+if (-not $GameExe) { throw 'Specify -GameExe with the path to your own local game_scarlett_master.exe.' }
+if (-not (Test-Path -LiteralPath $GameExe -PathType Leaf)) {
+    throw "Game executable not found: $GameExe. Game files must remain on your local disk."
+}
+$GameExe = (Resolve-Path -LiteralPath $GameExe).Path
+if (-not $GameExe.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Unexpected game filename (not an .exe): $GameExe"
+}
+if ($GameExe.StartsWith($bundle + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Game executable must be outside the diagnostic/source directory.'
+}
+
+$gameRoot = Split-Path $GameExe -Parent
+$store = Split-Path $gameRoot -Parent
+if (-not $LogDir) { $LogDir = Join-Path $store 'GTA6_CP02E_logs' }
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+$LogDir = (Resolve-Path -LiteralPath $LogDir).Path
+$env:VICTORY_GAME_DIR = $gameRoot
+$env:VICTORY_CACHE_DIR = Join-Path $store 'victory-cache'
+$env:VICTORY_DATA_DIR = Join-Path $store 'victory-data'
+New-Item -ItemType Directory -Path $env:VICTORY_CACHE_DIR, $env:VICTORY_DATA_DIR -Force | Out-Null
+
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$preflightLog = Join-Path $LogDir "cp02e-preflight-$stamp.txt"
+$gpuLog = Join-Path $LogDir "cp02e-gpu-$stamp.txt"
+$graphics = @()
+try { $graphics = @(Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object -ExpandProperty Name) }
+catch { Write-Warning "GPU inventory unavailable: $($_.Exception.Message)" }
+$matchedGpu = @($graphics | Where-Object { $_ -match 'GTX\s*1080\s*Ti' }).Count -gt 0
+$gameHash = (Get-FileHash -LiteralPath $GameExe -Algorithm SHA256).Hash
+$metadata = @(
+    "CP-02E preflight UTC: $([DateTime]::UtcNow.ToString('o'))",
+    "Windows build: $([Environment]::OSVersion.Version.Build)",
+    "PowerShell: $($PSVersionTable.PSVersion)",
+    "GPU(s): $($graphics -join '; ')",
+    "GTX 1080 Ti identified: $matchedGpu",
+    "Game executable (local only): $GameExe",
+    "Game executable SHA256: $gameHash",
+    "Host executable: $victory",
+    "Host executable SHA256: $((Get-FileHash -LiteralPath $victory -Algorithm SHA256).Hash)",
+    "GPU cache: $env:VICTORY_CACHE_DIR",
+    "Save data: $env:VICTORY_DATA_DIR",
+    "Logs: $LogDir"
+)
+$metadata | Set-Content -LiteralPath $preflightLog -Encoding UTF8
+Get-Content -LiteralPath $preflightLog | ForEach-Object { Write-Host $_ }
+if ([Environment]::OSVersion.Version.Build -lt 22000) {
+    Write-Warning 'This preset is intended for Windows 11; read the Agility SDK notes before continuing.'
+}
+if (-not $matchedGpu) {
+    Write-Warning 'GTX 1080 Ti was not identified; check the selected GPU before a real launch.'
+    if ($Run) { throw 'First boot aborted: target GPU not identified.' }
+}
+if ($ScanExe) {
+    if (-not (Get-Command Start-MpScan -ErrorAction SilentlyContinue)) {
+        throw 'Microsoft Defender custom scan is unavailable. Review the executable source before running.'
+    }
+    Write-Host 'Scanning ONLY the local executable with Microsoft Defender...'
+    Start-MpScan -ScanType CustomScan -ScanPath $GameExe -ErrorAction Stop
+    Write-Host 'Defender scan request completed. This does not prove file authenticity.'
+}
+
+Write-Host 'Running the host GPU capability probe...'
+$oldPreference = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    & $victory gpu *> $gpuLog
+    $gpuCode = $LASTEXITCODE
+} finally { $ErrorActionPreference = $oldPreference }
+Get-Content -LiteralPath $gpuLog -Tail 30 | ForEach-Object { Write-Host $_ }
+if ($gpuCode -ne 0) { throw "GPU probe failed (exit $gpuCode). Log: $gpuLog" }
+
+if (-not $Run) {
+    Write-Host 'CP-02E preflight finished; the game was NOT launched. Add -Run to try booting.'
+    return
+}
+
+Write-Warning 'Experimental first boot: title PSO, root resources and GPU indirect behavior remain incomplete.'
+Write-Warning 'An unknown or untrusted game executable is NOT made safe by this diagnostic tool.'
+Write-Host "Launching at 1280x720 (Series S, Safe, MipDrop 3), capped at $MaxSeconds seconds."
+Write-Host 'When the user-selection screen appears, use Enter in the game window.'
+& $play -Exe $GameExe -Safe -Scale 0.5 -MipDrop 3 -Hud -MaxSeconds $MaxSeconds `
+    -LogDir $LogDir -MinFreeGB 2 -More @{
+        VICTORY_CARD_BUFFERS_MB = '1536'
+        VICTORY_CARD_WINDOWS_MB = '768'
+        VICTORY_TEXTURE_ROOM_PERCENT = '80'
+        VICTORY_LOG = 'info'
+        VICTORY_D3D12_DRED = 'light'
+    }
+Write-Host "CP-02E finished. Keep the files in $LogDir for our analysis; do not upload game assets."
