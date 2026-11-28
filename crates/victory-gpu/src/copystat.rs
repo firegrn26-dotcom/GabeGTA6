@@ -633,6 +633,92 @@ fn pressure_memory_map() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_I43_PRESSURE_MAP"))
 }
 
+/// I4.4: a read-only summary of the *default* Win32 process heap alongside
+/// each I4 memory map. This cannot identify allocation sites or private
+/// heaps created by a library / driver, and it is never used to free memory.
+fn default_heap_boundary() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_I44_DEFAULT_HEAP"))
+}
+
+/// Matches the documented x64 HEAP_SUMMARY ABI. Explicit FFI keeps this
+/// small opt-in diagnostic independent of optional windows-sys bindings.
+#[repr(C)]
+struct DefaultHeapSummary {
+    cb: u32,
+    allocated: usize,
+    committed: usize,
+    reserved: usize,
+    max_reserve: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetProcessHeap() -> *mut std::ffi::c_void;
+    fn HeapSummary(heap: *mut std::ffi::c_void, flags: u32, summary: *mut DefaultHeapSummary) -> i32;
+}
+
+/// On the background memory-map thread only. Summarizes a heap whose
+/// lifetime the OS guarantees (GetProcessHeap), not the possibly transient
+/// handles from GetProcessHeaps. Never HeapWalk/HeapLock other DLL heaps.
+fn log_default_heap_boundary() {
+    let started = std::time::Instant::now();
+    let mut summary = DefaultHeapSummary {
+        cb: std::mem::size_of::<DefaultHeapSummary>() as u32,
+        allocated: 0,
+        committed: 0,
+        reserved: 0,
+        max_reserve: 0,
+    };
+    // SAFETY: the OS owns the default process heap for this process's
+    // lifetime. `summary` is a properly sized, mutable out parameter.
+    let success = unsafe {
+        let heap = GetProcessHeap();
+        !heap.is_null() && HeapSummary(heap, 0, &mut summary) != 0
+    };
+    if success {
+        tracing::info!(
+            "CP-02I I4.4 default process heap (MiB, not all host heaps): allocated {}, committed {}, reserved {}, maximum reserve {}; query {} ms; this does not identify a call stack or an allocation owner",
+            summary.allocated >> 20,
+            summary.committed >> 20,
+            summary.reserved >> 20,
+            summary.max_reserve >> 20,
+            started.elapsed().as_millis(),
+        );
+    } else {
+        tracing::warn!(
+            "CP-02I I4.4 default process heap summary unavailable (GetProcessHeap/HeapSummary); query {} ms; no inference from this sample",
+            started.elapsed().as_millis()
+        );
+    }
+}
+
+#[cfg(test)]
+mod i44_heap_boundary_tests {
+    use super::{DefaultHeapSummary, GetProcessHeap, HeapSummary};
+
+    #[test]
+    fn i44_heap_summary_uses_the_documented_win64_layout_and_works_on_current_process() {
+        assert_eq!(std::mem::size_of::<DefaultHeapSummary>(), 40);
+        let mut summary = DefaultHeapSummary {
+            cb: std::mem::size_of::<DefaultHeapSummary>() as u32,
+            allocated: 0,
+            committed: 0,
+            reserved: 0,
+            max_reserve: 0,
+        };
+        // SAFETY: as above; this smoke test never enumerates transient
+        // third-party heap handles and never mutates the heap.
+        let ok = unsafe {
+            let heap = GetProcessHeap();
+            !heap.is_null() && HeapSummary(heap, 0, &mut summary) != 0
+        };
+        assert!(ok, "Win32 HeapSummary must work on the default process heap");
+        assert!(summary.allocated <= summary.committed);
+        assert!(summary.committed <= summary.reserved);
+    }
+}
+
 /// A single extra map near the measured I4.2 loading spike, not at boot or
 /// whenever other applications happen to consume system RAM. Both inputs are
 /// from the same already-sampled log_memory() call; this is not a watchdog.
@@ -802,6 +888,9 @@ fn log_memory_map() {
         started.elapsed().as_millis(),
         text.join("; ")
     );
+    if default_heap_boundary() {
+        log_default_heap_boundary();
+    }
     // The private allocations the kinds above leave as "other" (and the
     // write-combined ones), grouped by their size: the sizes name their
     // owners (the pipeline library's file to the byte, a snapshot buffer
