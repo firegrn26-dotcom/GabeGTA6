@@ -46,9 +46,13 @@ fresh GPU resources were verified in `dab3e5c`, but the `count=0` case
 **still failed** (`ExecuteIndirect` executed two worker groups). The test
 `warp_gpu_indirect_zero_and_over_max_unresolved` therefore remains in
 the source as an **explicitly ignored, opt-in reproducer**; it is **not**
-counted as passing coverage. The mandatory Windows test now exercises only
-GPU-written `count=1` and `count=3`. CPU-written indirect count bounds are
-separately tested by the existing earlier WARP regressions. Intra-list
+counted as passing coverage. Additional [CI #46085889237](https://github.com/firegrn26-dotcom/GabeGTA6/actions/runs/46085889237)
+failed even for `count=1`: the first GPU-produced argument read back as `4`
+rather than `2`. Therefore **both GPU-generated tests are now explicitly
+ignored (opt-in) until the producer/consumer corruption is explained**;
+neither is passing coverage. CPU-written indirect count bounds are
+separately tested by the earlier WARP regressions and a new CPU control.
+Intra-list
 producer→consumer ordering remains **untested by the split-list variant**.
 
 Mandatory gates: focused CI WARP/D3D12 debug test, complete default and
