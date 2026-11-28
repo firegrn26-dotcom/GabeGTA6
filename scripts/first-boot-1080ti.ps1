@@ -7,6 +7,8 @@
 # remains Safe. Both modes preserve the free-RAM watchdog and timeout.
 # CP-02H -WindowGrid1M is a separate opt-in 1-MiB window experiment with
 # expensive memory-map/category tracing, for one bounded hardware test only.
+# CP-02I I3 -WindowBudgetMB is a separate opt-in cap on CPU title-window
+# copies during memory pressure; its default is off for a matched A/B run.
 # Example:
 #   .\scripts\first-boot-1080ti.ps1 -GameExe 'D:\MyGame\game_scarlett_master.exe' -Run -ScanExe
 param(
@@ -16,6 +18,7 @@ param(
     [switch]$SelfTest,
     [switch]$Performance,
     [switch]$WindowGrid1M,
+    [ValidateRange(0, 8192)][int]$WindowBudgetMB = 0,
     [ValidateRange(30, 900)][int]$MaxSeconds = 180,
     [string]$LogDir = ''
 )
@@ -29,6 +32,7 @@ function New-Cp02eLaunchOptions {
     param(
         [bool]$FastMode,
         [bool]$Grid1M = $false,
+        [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
         [string]$DiagnosticsDir
@@ -55,6 +59,11 @@ function New-Cp02eLaunchOptions {
         }
     }
     if (-not $FastMode) { $options.Safe = $true }
+    if ($BudgetMB -gt 0) {
+        # Keep this in -More: the lower-level launcher resets inherited
+        # VICTORY_* variables before starting the process.
+        $options.More.VICTORY_WINDOW_BUDGET_MB = [string]$BudgetMB
+    }
     if ($Grid1M) {
         # Smaller windows only for asks with known lengths. Unsized GPU root
         # views retain their existing 4-MiB span, avoiding read truncation.
@@ -79,6 +88,7 @@ if ($SelfTest) {
     $safeOptions = New-Cp02eLaunchOptions -FastMode $false -TargetExe 'X:\fixture.exe' -Seconds 180 -DiagnosticsDir 'X:\logs'
     $fastOptions = New-Cp02eLaunchOptions -FastMode $true -TargetExe 'X:\fixture.exe' -Seconds 360 -DiagnosticsDir 'X:\logs'
     $gridOptions = New-Cp02eLaunchOptions -FastMode $true -Grid1M $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $budgetOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
     }
@@ -98,6 +108,14 @@ if ($SelfTest) {
         $gridOptions.More.VICTORY_MEMORY_CATEGORIES -ne '1' -or
         $gridOptions.More.VICTORY_XMEM_TRACE -ne '1') {
         throw 'CP-02H window-grid diagnostics must be explicit and preserve the RAM guard.'
+    }
+    if ($safeOptions.More.ContainsKey('VICTORY_WINDOW_BUDGET_MB') -or
+        $fastOptions.More.ContainsKey('VICTORY_WINDOW_BUDGET_MB') -or
+        -not $budgetOptions.ContainsKey('Safe') -or
+        $budgetOptions.More.VICTORY_WINDOW_BUDGET_MB -ne '2048' -or
+        $budgetOptions.MinFreeGB -ne 2 -or $budgetOptions.MipDrop -ne 3 -or
+        $budgetOptions.Scale -ne 0.5 -or $budgetOptions.MaxSeconds -ne 90) {
+        throw 'CP-02I I3 RAM cap must be opt-in, safe-profile compatible and watchdog bounded.'
     }
     Write-Host 'CP-02E PS5.1 self-test PASS (game execution not attempted)'
     return
@@ -150,6 +168,7 @@ $metadata = @(
     "Game executable SHA256: $gameHash",
     "Host executable: $victory",
     "Host executable SHA256: $((Get-FileHash -LiteralPath $victory -Algorithm SHA256).Hash)",
+    "I3 optional CPU window budget (MiB; zero disables): $WindowBudgetMB",
     "GPU cache: $env:VICTORY_CACHE_DIR",
     "Save data: $env:VICTORY_DATA_DIR",
     "Logs: $LogDir"
@@ -199,10 +218,14 @@ if ($Performance) {
 if ($WindowGrid1M) {
     Write-Warning 'CP-02H 1-MiB windows plus costly memory categories/map: experimental; default GPU root-view windows remain 4 MiB.'
 }
+if ($WindowBudgetMB -gt 0) {
+    Write-Warning "CP-02I I3 opt-in RAM cap: $WindowBudgetMB MiB. Idle CPU windows may be recopied; measure both RAM and frame time."
+}
 $mode = if ($WindowGrid1M) { 'Performance + CP-02H 1-MiB sized windows' } elseif ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
+if ($WindowBudgetMB -gt 0) { $mode += " + I3 CPU window budget $WindowBudgetMB MiB" }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
-$launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) -TargetExe $GameExe `
+$launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
 Write-Host "CP-02E finished. Keep the files in $LogDir for our analysis; do not upload game assets."

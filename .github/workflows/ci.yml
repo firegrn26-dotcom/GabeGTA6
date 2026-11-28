@@ -174,3 +174,39 @@ jobs:
               '${{ needs.test-diagnostics.result }}' -ne 'success') {
             exit 1
           }
+
+  package-i3-gtx1080ti:
+    name: I3 opt-in GTX 1080 Ti diagnostic ZIP (no release)
+    needs: check
+    if: github.ref == 'refs/heads/diag-cp02i-i3-budget-lifetime'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    # Top-level contents: read is sufficient. No release/tag/write action.
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile diagnostic host
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Compile separate GPU tests
+        run: cargo test --locked -p victory-shader --lib --no-run
+      - name: Install DirectX Agility SDK next to host
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package host and guarded A/B scripts; never include title assets
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          $tests = @(Get-ChildItem target\debug\deps\victory_shader-*.exe)
+          if ($tests.Count -ne 1) { throw "Expected one GPU test executable; found $($tests.Count)" }
+          Copy-Item $tests[0].FullName "$out\target\diag\victory-mesh-tests.exe"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          Compress-Archive -Path "$out\*" -DestinationPath GabeGTA6-I3-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I3-Windows
+          path: GabeGTA6-I3-windows.zip
