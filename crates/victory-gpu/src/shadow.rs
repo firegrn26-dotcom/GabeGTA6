@@ -6206,8 +6206,10 @@ void main() {
             list.Close().expect("close list");
         }
 
-        // Once recorded, only descriptor slots own the buffer. They cannot
-        // be retired until the fence signals after this list has run.
+        // Descriptor slots must still own the correct COM buffer when the
+        // registry no longer names either range. Release the temporary test
+        // reference before submitting, so only GPU-side owners remain.
+        let backing = full.buffer.clone();
         {
             let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
             assert!(map.remove(&(cell as u64, 2 * WINDOW)).is_some());
@@ -6216,8 +6218,9 @@ void main() {
         }
         drop(full);
         drop(root_view);
-        assert!(!heap.shows_none(0), "first descriptor retains the GPU backing");
-        assert!(!heap.shows_none(1), "unsized descriptor retains the GPU backing");
+        assert_eq!(heap.shows(0, &backing), Some(true), "first descriptor retains the GPU backing");
+        assert_eq!(heap.shows(1, &backing), Some(true), "unsized descriptor retains the GPU backing");
+        drop(backing);
 
         let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .expect("fence");
