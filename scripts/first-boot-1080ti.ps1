@@ -20,6 +20,8 @@
 # when host private bytes are >=10 GiB and system RAM falls to <=6 GiB.
 # CP-02I I4.4 -HeapBoundary adds a read-only *default Win32 process heap*
 # summary to the I4.3 maps; other DLL/driver heaps are not enumerated.
+# CP-02I I4.5 -WprTraceGuard is for a separate, non-admin game launch while
+# an admin terminal records WPR Heap. It stops at 8 GiB free and polls 1 s.
 # Example:
 #   .\scripts\first-boot-1080ti.ps1 -GameExe 'D:\MyGame\game_scarlett_master.exe' -Run -ScanExe
 param(
@@ -35,6 +37,7 @@ param(
     [switch]$OwnerCensus,
     [switch]$PressureMap,
     [switch]$HeapBoundary,
+    [switch]$WprTraceGuard,
     [ValidateRange(0, 8192)][int]$WindowBudgetMB = 0,
     [ValidateRange(30, 900)][int]$MaxSeconds = 180,
     [string]$LogDir = ''
@@ -55,6 +58,7 @@ function New-Cp02eLaunchOptions {
         [bool]$Owners = $false,
         [bool]$Pressure = $false,
         [bool]$Heap = $false,
+        [bool]$TraceGuard = $false,
         [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
@@ -67,8 +71,8 @@ function New-Cp02eLaunchOptions {
         Hud = $true
         MaxSeconds = $Seconds
         LogDir = $DiagnosticsDir
-        MinFreeGB = 2
-        GuardPollSeconds = $(if ($Pressure) { 1 } else { 3 })
+        MinFreeGB = $(if ($TraceGuard) { 8 } else { 2 })
+        GuardPollSeconds = $(if ($Pressure -or $TraceGuard) { 1 } else { 3 })
         More = @{
             VICTORY_CARD_BUFFERS_MB = '1536'
             VICTORY_CARD_WINDOWS_MB = '768'
@@ -146,6 +150,7 @@ if ($SelfTest) {
     $ownerOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $pressureOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -Pressure $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $heapOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -Pressure $true -Heap $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
+    $traceOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -TraceGuard $true -TargetExe 'X:\fixture.exe' -Seconds 60 -DiagnosticsDir 'X:\logs'
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
     }
@@ -235,6 +240,19 @@ if ($SelfTest) {
         $ownerOptions.More.ContainsKey('VICTORY_I44_DEFAULT_HEAP')) {
         throw 'CP-02I I4.4 must add only the opt-in default heap summary on top of I4.3; RAM guard unchanged.'
     }
+    if ($traceOptions.MinFreeGB -ne 8 -or $traceOptions.GuardPollSeconds -ne 1 -or
+        $traceOptions.MaxSeconds -ne 60 -or -not $traceOptions.ContainsKey('Safe') -or
+        $traceOptions.More.VICTORY_WINDOW_BUDGET_MB -ne '2048' -or
+        $traceOptions.More.VICTORY_MEMORY_MAP -ne '2' -or
+        $traceOptions.More.VICTORY_I42_WINDOW_OWNERS -ne '1' -or
+        $traceOptions.More.ContainsKey('VICTORY_I43_PRESSURE_MAP') -or
+        $traceOptions.More.ContainsKey('VICTORY_I44_DEFAULT_HEAP') -or
+        $traceOptions.More.ContainsKey('VICTORY_I4_EARLY_PRESSURE') -or
+        $traceOptions.More.ContainsKey('VICTORY_I41_COVERING_WINDOWS') -or
+        $pressureOptions.MinFreeGB -ne 2 -or $heapOptions.MinFreeGB -ne 2 -or
+        $safeOptions.MinFreeGB -ne 2) {
+        throw 'CP-02I I4.5 WPR guard must be opt-in, higher-margin and isolated from all earlier profiles.'
+    }
     Write-Host 'CP-02E PS5.1 self-test PASS (game execution not attempted)'
     return
 }
@@ -293,7 +311,9 @@ $metadata = @(
     "I4.2 non-mutating window-owner census: $([bool]$OwnerCensus)",
     "I4.3 pressure-triggered VirtualQuery census: $([bool]$PressureMap)",
     "I4.4 default process heap boundary: $([bool]$HeapBoundary)",
-    "Free-RAM watchdog poll interval (seconds): $(if ($PressureMap) { 1 } else { 3 })",
+    "I4.5 opt-in WPR trace safety guard: $([bool]$WprTraceGuard)",
+    "Free-RAM watchdog limit (GiB): $(if ($WprTraceGuard) { 8 } else { 2 })",
+    "Free-RAM watchdog poll interval (seconds): $(if ($PressureMap -or $WprTraceGuard) { 1 } else { 3 })",
     "GPU cache: $env:VICTORY_CACHE_DIR",
     "Save data: $env:VICTORY_DATA_DIR",
     "Logs: $LogDir"
@@ -341,6 +361,22 @@ if ($Run -and $PressureMap -and (-not $OwnerCensus -or $WindowBudgetMB -ne 2048 
 if ($Run -and $HeapBoundary -and -not $PressureMap) {
     throw '-HeapBoundary requires -PressureMap; it never runs without the I4.3 safety profile.'
 }
+if ($Run -and $WprTraceGuard -and (-not $OwnerCensus -or $WindowBudgetMB -ne 2048 -or
+    $Performance -or $WindowGrid1M -or $CoveringWindows -or $MemoryPolicy -or
+    $PressureMap -or $HeapBoundary)) {
+    throw '-WprTraceGuard requires -OwnerCensus -WindowBudgetMB 2048, Safe mode, and no I4.3/I4.4 trace overhead.'
+}
+if ($Run -and $WprTraceGuard) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object -TypeName Security.Principal.WindowsPrincipal -ArgumentList $identity
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'I4.5 game launch must run in a NON-ADMIN PowerShell. Only the separate WPR recorder needs Administrator.'
+    }
+    $freeGB = [double](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory * 1KB / 1GB
+    if ($freeGB -lt 12) {
+        throw "I4.5 refuses to launch with only $([math]::Round($freeGB, 2)) GiB free RAM; close background apps first."
+    }
+}
 
 Write-Warning 'Experimental first boot: title PSO, root resources and GPU indirect behavior remain incomplete.'
 Write-Warning 'An unknown or untrusted game executable is NOT made safe by this diagnostic tool.'
@@ -371,6 +407,9 @@ if ($PressureMap) {
 if ($HeapBoundary) {
     Write-Warning 'CP-02I I4.4: read-only HeapSummary of the default Windows process heap; other private heaps/driver allocations are NOT classified. A summary may temporarily block heap allocation; no memory will be freed.'
 }
+if ($WprTraceGuard) {
+    Write-Warning 'CP-02I I4.5 WPR trace safety: stopping the game at under 8 GiB free physical RAM with 1-s polling; WPR itself must run separately and elevated. This is not an FPS benchmark.'
+}
 $mode = if ($WindowGrid1M) { 'Performance + CP-02H 1-MiB sized windows' } elseif ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
 if ($WindowBudgetMB -gt 0) { $mode += " + I3 CPU window budget $WindowBudgetMB MiB" }
 if ($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus -or $PressureMap) { $mode += ' + I4 memory census' }
@@ -379,12 +418,14 @@ if ($CoveringWindows) { $mode += ' + I4.1 full-coverage window reuse' }
 if ($OwnerCensus) { $mode += ' + I4.2 window-owner census' }
 if ($PressureMap) { $mode += ' + I4.3 pressure memory map' }
 if ($HeapBoundary) { $mode += ' + I4.4 default heap boundary' }
+if ($WprTraceGuard) { $mode += ' + I4.5 WPR 8-GiB trace guard' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
 $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
+    -TraceGuard ([bool]$WprTraceGuard) `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
