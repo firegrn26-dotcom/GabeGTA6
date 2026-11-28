@@ -5995,6 +5995,237 @@ mod window_tests {
     /// complete copy *after* the first GPU fence. Both phases write through
     /// a shader-visible UAV slot and must survive a second command list.
     ///
+
+    /// Parallel CPU preparation writes to DISJOINT descriptor slots. Two
+    /// independently recorded GPU lists then use those slots after the
+    /// title window registry has released its alias names and Arc owners.
+    /// The descriptor heap's kept resources must survive until the fence.
+    /// Never mutate a slot used by a submitted, unfinished list.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run explicitly with WARP, VICTORY_WINDOW_KB=1024 and GPU debug"]
+    fn concurrent_aliased_descriptor_lists_keep_resources_until_fence_on_warp() {
+        use super::{LOOSE, find, window};
+        use crate::descriptor::host::HostHeap;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+
+        const M: usize = 1 << 20;
+        assert_eq!(window(), M as u64);
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("VICTORY_CARD_WINDOWS_MB").as_deref(), Ok("0"));
+
+        let host = crate::host::host().expect("Windows WARP D3D12 device");
+        let device = &host.device;
+        let heap = Arc::new(HostHeap::new(false, 6).expect("host shader-visible heap"));
+
+        let mut title = vec![0u8; 16 * M];
+        let origin = title.as_ptr() as usize;
+        let cell = origin.next_multiple_of(WINDOW as usize);
+        assert!(cell + 2 * WINDOW as usize <= origin + title.len());
+        let a = cell + M + 0x1000;
+        let b = cell + 5 * M + 0x1000;
+        let value_a = 0x1357_9bdfu32;
+        let value_b = 0x2468_ace0u32;
+        title[a - origin..a - origin + 4].copy_from_slice(&value_a.to_le_bytes());
+        title[b - origin..b - origin + 4].copy_from_slice(&value_b.to_le_bytes());
+
+        let full_a = find(cell as u64 + 0x1000, 1).expect("first full window");
+        let full_b = find(cell as u64 + WINDOW + 0x1000, 1).expect("second full window");
+        let alias_a = find(a as u64, 256).expect("first sized alias");
+        let alias_b = find(b as u64, 256).expect("second sized alias");
+        assert!(Arc::ptr_eq(&full_a, &alias_a));
+        assert!(Arc::ptr_eq(&full_b, &alias_b));
+        assert!(!Arc::ptr_eq(&full_a, &full_b));
+        full_a.update(a, 4);
+        full_b.update(b, 4);
+        let offset_a = a as u64 - full_a.start;
+        let offset_b = b as u64 - full_b.start;
+
+        let mut output: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                None,
+                &mut output,
+            )
+        }
+        .expect("output resource");
+        let output = output.expect("output resource");
+        let back = host.read_back_buffer(24).expect("readback resource");
+
+        const READ_TWO: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=2)), DescriptorTable(UAV(u0))"
+ByteAddressBuffer source0 : register(t0);
+ByteAddressBuffer source1 : register(t1);
+RWByteAddressBuffer result : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {
+    result.Store(0, source0.Load(0));
+    result.Store(4, source1.Load(0));
+}
+"#;
+        let shader = crate::host::compile(READ_TWO, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile parallel descriptor shader");
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &shader) }
+            .expect("compute root signature");
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: shader.as_ptr().cast(),
+                    BytecodeLength: shader.len(),
+                },
+                ..Default::default()
+            })
+        }
+        .expect("parallel compute PSO");
+
+        fn record(
+            device: ID3D12Device,
+            heap: Arc<HostHeap>,
+            root: ID3D12RootSignature,
+            pso: ID3D12PipelineState,
+            first: ID3D12Resource,
+            first_offset: u64,
+            second: ID3D12Resource,
+            second_offset: u64,
+            output: ID3D12Resource,
+            slot: u32,
+            output_offset: u64,
+        ) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+            // Each thread owns an independent triple of descriptor slots
+            // and an independent allocator/list.
+            heap.raw_at(slot, &first, first_offset, 4);
+            heap.raw_at(slot + 1, &second, second_offset, 4);
+            heap.raw_uav_at(slot + 2, &output, output_offset, 8);
+            let allocator: ID3D12CommandAllocator =
+                unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                    .expect("parallel command allocator");
+            let list: ID3D12GraphicsCommandList = unsafe {
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            }
+            .expect("parallel command list");
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootDescriptorTable(0, heap.gpu_handle(slot));
+                list.SetComputeRootDescriptorTable(1, heap.gpu_handle(slot + 2));
+                list.Dispatch(1, 1, 1);
+                list.Close().expect("close independently recorded list");
+            }
+            (allocator, list)
+        }
+
+        // Threads prepare distinct descriptor slots concurrently. All six
+        // slots are immutable from submission until GPU fence completion.
+        let (first_list, second_list) = std::thread::scope(|scope| {
+            let (device_a, device_b) = (device.clone(), device.clone());
+            let (heap_a, heap_b) = (heap.clone(), heap.clone());
+            let (root_a, root_b) = (root.clone(), root.clone());
+            let (pso_a, pso_b) = (pso.clone(), pso.clone());
+            let (out_a, out_b) = (output.clone(), output.clone());
+            let (a1, b1) = (alias_a.buffer.clone(), alias_b.buffer.clone());
+            let (a2, b2) = (alias_a.buffer.clone(), alias_b.buffer.clone());
+            let left = scope.spawn(move || record(
+                device_a, heap_a, root_a, pso_a, a1, offset_a,
+                b1, offset_b, out_a, 0, 0,
+            ));
+            let right = scope.spawn(move || record(
+                device_b, heap_b, root_b, pso_b, b2, offset_b,
+                a2, offset_a, out_b, 3, 16,
+            ));
+            (left.join().expect("first recording thread"), right.join().expect("second recording thread"))
+        });
+        for (slot, resource) in [(0, &alias_a.buffer), (1, &alias_b.buffer), (3, &alias_b.buffer), (4, &alias_a.buffer)] {
+            assert_eq!(heap.shows(slot, resource), Some(true), "recorded SRV still owns its copy");
+        }
+        assert_eq!(heap.shows(2, &output), Some(true));
+        assert_eq!(heap.shows(5, &output), Some(true));
+
+        // Simulate title-side eviction after recording but BEFORE execution:
+        // no registry key or Shadow Arc may be needed for the in-flight GPU
+        // read, since HostHeap::kept retains both COM resources.
+        {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            for key in [
+                (cell as u64, WINDOW),
+                (cell as u64 + M as u64, M as u64),
+                (cell as u64 + WINDOW, WINDOW),
+                (cell as u64 + WINDOW + M as u64, M as u64),
+            ] {
+                assert!(map.remove(&key).is_some(), "expected alias key");
+            }
+            super::LIVE_WINDOW_ALIASES.fetch_sub(2, std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(alias_a);
+        drop(alias_b);
+        drop(full_a);
+        drop(full_b);
+
+        let copy_allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .expect("readback allocator");
+        let copy_list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &copy_allocator, None)
+        }
+        .expect("readback list");
+        unsafe {
+            copy_list.ResourceBarrier(&[crate::host::transition(
+                &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            copy_list.CopyBufferRegion(&back, 0, &output, 0, 24);
+            copy_list.Close().expect("close readback list");
+        }
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .expect("GPU fence");
+        unsafe {
+            host.queue().ExecuteCommandLists(&[
+                Some(first_list.1.cast::<ID3D12CommandList>().expect("first list interface")),
+                Some(second_list.1.cast::<ID3D12CommandList>().expect("second list interface")),
+                Some(copy_list.cast::<ID3D12CommandList>().expect("readback list interface")),
+            ]);
+            host.queue().Signal(&fence, 1).expect("signal combined GPU fence");
+            let started = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "parallel WARP fence timeout");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("map parallel GPU readback");
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 24);
+            assert_eq!(&bytes[0..4], &value_a.to_le_bytes(), "first list first SRV");
+            assert_eq!(&bytes[4..8], &value_b.to_le_bytes(), "first list second SRV");
+            assert_eq!(&bytes[16..20], &value_b.to_le_bytes(), "second list first SRV");
+            assert_eq!(&bytes[20..24], &value_a.to_le_bytes(), "second list second SRV");
+            back.Unmap(0, None);
+        }
+        // Teardown only after the GPU fence. Old resources are retired by
+        // HostHeap::keep; this must not rewrite any still-active GPU slot.
+        for slot in [0, 1, 3, 4] {
+            heap.null_raw_at(slot);
+        }
+        for slot in [2, 5] {
+            heap.null_raw_uav_at(slot);
+        }
+        assert!(heap.shows_none(0));
+    }
+
     /// Do not rewrite a descriptor while its earlier command list is in
     /// flight: D3D12 does not guarantee what such a list would read.
     #[cfg(feature = "diagnostics")]
