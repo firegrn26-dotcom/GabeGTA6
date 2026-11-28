@@ -1662,6 +1662,44 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
+    /// D3D12 state-array limits apply before `items` interprets caller-owned
+    /// memory. Invalid counts must never produce an enormous raw slice.
+    fn bounded_items<'a, T>(ptr: *const T, count: u32, max: u32) -> Option<&'a [T]> {
+        if count > max || (count > 0 && ptr.is_null()) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(count, max, "invalid console state-array count/pointer; ignored"));
+            return None;
+        }
+        Some(items(ptr, count))
+    }
+
+    /// A console render-target handle range is spaced in 128-byte units.
+    /// Reject a range that would overflow rather than wrapping GPU handles.
+    fn target_handles(count: u32, handles: *const u64, one_range: bool) -> Option<Vec<u64>> {
+        const MAX_TARGETS: u32 = 8;
+        if count > MAX_TARGETS {
+            return None;
+        }
+        if !one_range {
+            return Some(bounded_items(handles, count, MAX_TARGETS)?.to_vec());
+        }
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        if handles.is_null() {
+            return None;
+        }
+        // SAFETY: this is the first of `count` title-provided handles; only
+        // the range arithmetic is checked here, not pointer accessibility.
+        let first = unsafe { *handles };
+        first.checked_add(128 * u64::from(count - 1))?;
+        Some((0..count).map(|i| first + 128 * u64::from(i)).collect())
+    }
+
+    fn vertex_slot_range_valid(start: u32, count: u32) -> bool {
+        start.checked_add(count).is_some_and(|end| end <= 32)
+    }
+
     /// Validate the console ABI's root constant dimensions *before* making
     /// a slice of caller-owned memory. State::set_constants also checks its
     /// own bounds, but that is too late for a malicious 32-bit `count`.
@@ -1692,10 +1730,12 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        let Some(viewports) = bounded_items(viewports, count, 16) else { return };
+        with_state(this, |list, s| s.set_viewports(list, viewports));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        let Some(rects) = bounded_items(rects, count, 16) else { return };
+        with_state(this, |list, s| s.set_scissors(list, rects));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         with_state(this, |list, s| {
@@ -1710,7 +1750,8 @@ mod state {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        let Some(heaps) = bounded_items(heaps, count, 2) else { return };
+        with_state(this, |_, s| s.set_heaps(heaps));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         with_state(this, |_, s| s.set_table(true, slot, handle));
@@ -1766,6 +1807,14 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        if !vertex_slot_range_valid(start, count) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(start, count, "vertex-buffer slot range exceeds 32; ignored"));
+            return;
+        }
+        if !views.is_null() && bounded_items(views, count, 32).is_none() {
+            return;
+        }
         with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -1783,12 +1832,10 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
-        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
-            // SAFETY: the title passes the first handle.
-            let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
-        } else {
-            items(handles, count).to_vec()
+        let Some(handles) = target_handles(count, handles, one_range != 0) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(count, one_range, "invalid console render targets; ignored"));
+            return;
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
@@ -1876,7 +1923,30 @@ mod state {
 
     #[cfg(test)]
     mod root_input_tests {
-        use super::root_words;
+        use super::{bounded_items, root_words, target_handles, vertex_slot_range_valid};
+
+        #[test]
+        fn console_state_arrays_reject_oversized_counts_before_raw_slices() {
+            let bad = std::ptr::dangling::<u32>();
+            for (count, maximum) in [(17, 16), (3, 2), (33, 32), (9, 8), (u32::MAX, 8)] {
+                assert!(bounded_items(bad, count, maximum).is_none());
+            }
+            let words = [7u32, 8];
+            assert_eq!(bounded_items(words.as_ptr(), 2, 2), Some(words.as_slice()));
+            assert_eq!(bounded_items(std::ptr::null::<u32>(), 0, 2), Some(&[][..]));
+            assert!(bounded_items(std::ptr::null::<u32>(), 1, 2).is_none());
+
+            assert!(vertex_slot_range_valid(0, 32));
+            assert!(vertex_slot_range_valid(31, 1));
+            assert!(!vertex_slot_range_valid(31, 2));
+            assert!(!vertex_slot_range_valid(u32::MAX, 1));
+            assert!(target_handles(9, std::ptr::dangling(), true).is_none());
+            let first = 0x1000u64;
+            assert_eq!(target_handles(3, &first, true), Some(vec![0x1000, 0x1080, 0x1100]));
+            let overflow = u64::MAX - 127;
+            assert!(target_handles(3, &overflow, true).is_none());
+            assert_eq!(target_handles(0, std::ptr::null(), true), Some(Vec::new()));
+        }
 
         #[test]
         fn root_constant_abi_rejects_giant_counts_before_constructing_slices() {
