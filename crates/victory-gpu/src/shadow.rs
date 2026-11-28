@@ -5967,8 +5967,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, named_covering_cell,
-        resolve_card_limits, tail_of, window_alias_keys, window_of, window_victims,
+        WINDOW, cover, default_card_limits_mb, evictable_window_budget, grid, holder, longest_tail,
+        named_covering_cell, resolve_card_limits, tail_of, window_alias_keys, window_of, window_victims,
     };
     use std::{collections::BTreeMap, sync::Arc};
 
