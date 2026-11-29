@@ -3564,6 +3564,9 @@ impl State {
             .map(|r| r.1);
         let first_word = compute_word(&m.compute, victory_shader::emit::USER_MESH_GROUP_BASE);
         let l = &list.list;
+        // I5.6 opt-in: the GPU-generated count suppresses empty indirect
+        // dispatch/draw commands. The CPU never reads the title's group count.
+        let count_gate = crate::mesh_args::count_gate_on();
         #[cfg(feature = "diagnostics")]
         let phases = {
             let potential_slices = max.saturating_mul(65_535u32.div_ceil(capacity));
@@ -3619,7 +3622,11 @@ impl State {
                 if let Some((param, word)) = first_word {
                     l.SetComputeRoot32BitConstant(param, group_base, word);
                 }
-                l.ExecuteIndirect(&dispatch, 1, args, crate::mesh_args::DISPATCH_AT, None::<&ID3D12Resource>, 0);
+                l.ExecuteIndirect(
+                    &dispatch, 1, args, crate::mesh_args::DISPATCH_AT,
+                    if count_gate { Some(args) } else { None },
+                    if count_gate { crate::mesh_args::COUNT_AT } else { 0 },
+                );
                 l.ResourceBarrier(&[crate::host::transition(
                     buffer,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -3637,7 +3644,11 @@ impl State {
                 unsafe {
                     l.SetGraphicsRootShaderResourceView(m.records, gpu);
                     l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                    l.ExecuteIndirect(&draw, 1, args, crate::mesh_args::DRAW_AT, None::<&ID3D12Resource>, 0);
+                    l.ExecuteIndirect(
+                        &draw, 1, args, crate::mesh_args::DRAW_AT,
+                        if count_gate { Some(args) } else { None },
+                        if count_gate { crate::mesh_args::COUNT_AT } else { 0 },
+                    );
                 }
                 self.mesh_scissor(list, false);
             }

@@ -11,6 +11,7 @@ param(
     [switch]$GpuSpans,
     [switch]$GpuHotspots,
     [switch]$GpuMeshPhases,
+    [switch]$MeshCountGate,
     [ValidateRange(30, 120)][int]$MaxSeconds = 90,
     [string]$LogDir = ''
 )
@@ -21,7 +22,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -45,9 +46,8 @@ if ($GpuHotspots -and ($Wpr -or $Performance -or -not $DredFaults -or $GpuSpans)
 if ($GpuMeshPhases -and -not $GpuHotspots) {
     throw 'I5.4 -GpuMeshPhases requires -GpuHotspots (and the existing Safe + -DredFaults profile).'
 }
-if ($MaxSeconds -gt 90 -and (-not $GpuMeshPhases -or -not $GpuHotspots -or -not $DredFaults -or
-    $Performance -or $Wpr -or $GpuSpans)) {
-    throw 'I5.5 91-120 seconds requires Safe + -DredFaults -GpuHotspots -GpuMeshPhases, without WPR or -GpuSpans.'
+if ($MaxSeconds -gt 90 -and (-not $DredFaults -or $Performance -or $Wpr -or $GpuSpans)) {
+    throw 'I5.6 91-120 seconds requires Safe + -DredFaults, without WPR or -GpuSpans.'
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -89,15 +89,12 @@ try {
     }
 
     Write-Host "I4.7 bounded diagnostic: game only in this NON-ADMIN console; host $hostExe"
-    if ($MaxSeconds -gt 90) {
-        Write-Host 'Free physical RAM watchdog: 4 GiB, checked every 1 second (extended I5.5 test).'
-    } else {
-        Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
-    }
+    Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
     Write-Host "I5.0 renderer mode: $(if ($Performance) { 'PERFORMANCE (opt-in, experimental)' } else { 'Safe (reference)' })" 
     Write-Host "I5.1 GPU timestamps: $(if ($GpuSpans) { 'ON (diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.2/I5.3 GPU command/pipeline hotspots: $(if ($GpuHotspots) { 'ON (1/16 host lists; diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.4 indirect mesh phase breakdown: $(if ($GpuMeshPhases) { 'ON (bounded; extra GPU timestamps)' } else { 'off' })"
+    Write-Host "I5.6 GPU zero-group count gate: $(if ($MeshCountGate) { 'ON (experimental performance A/B)' } else { 'off (reference)' })"
     Write-Host "I4.9 DRED A/B mode: $(if ($DredFaults) { 'faults-only (no auto-breadcrumbs)' } else { 'light (historical auto-breadcrumbs)' })" 
     Write-Host "Logs: $LogDir"
 
@@ -115,6 +112,7 @@ try {
     if ($GpuSpans) { $launch.GpuSpans = $true }
     if ($GpuHotspots) { $launch.GpuHotspots = $true }
     if ($GpuMeshPhases) { $launch.GpuMeshPhases = $true }
+    if ($MeshCountGate) { $launch.MeshCountGate = $true }
 
     if ($Wpr) {
         if (-not (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {

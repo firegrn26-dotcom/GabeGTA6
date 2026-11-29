@@ -6,6 +6,9 @@
 //! of ours, which the two indirect executions then read; the CPU never sees
 //! the group count. Every possible slice is dispatched with GPU-generated
 //! zero counts when the title asked for fewer groups (P031).
+//! I5.6 optionally lets ExecuteIndirect read a GPU-generated command count
+//! from the same argument buffer. Zero-group slices then execute no dispatch
+//! or draw instead of interpreting an empty indirect command.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -17,6 +20,12 @@ use crate::host::{HostList, host, transition};
 /// Where the dispatch record is in the buffer; the draw record follows it.
 pub(crate) const DISPATCH_AT: u64 = 0;
 pub(crate) const DRAW_AT: u64 = 16;
+pub(crate) const COUNT_AT: u64 = 32;
+
+pub(crate) fn count_gate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_COUNT_GATE").is_some_and(|v| v == "1"))
+}
 
 pub(crate) const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), UAV(u0)"
@@ -36,6 +45,9 @@ void main() {
     uint groups = total > base ? min(total - base, capacity) : 0u;
     args.Store3(0, uint3(groups, 1, 1));
     args.Store4(16, uint4(groups * max_primitives * 3u, 1, 0, 0));
+#if I56_COUNT_GATE
+    args.Store(32, groups != 0u ? 1u : 0u);
+#endif
 }
 "#;
 
@@ -65,13 +77,19 @@ fn made() -> Option<&'static Made> {
 fn make() -> windows::core::Result<Made> {
     let host = host().ok_or_else(windows::core::Error::empty)?;
     let device = &host.device;
+    // Keep the unmodified 32-byte baseline when the opt-in is absent.
+    let source = if count_gate_on() {
+        format!("#define I56_COUNT_GATE 1\n{SOURCE}")
+    } else {
+        SOURCE.to_owned()
+    };
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("mesh_args"),
             None,
             None,
@@ -94,7 +112,9 @@ fn make() -> windows::core::Result<Made> {
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let args = host.uav_buffer(32).ok_or_else(windows::core::Error::empty)?;
+    let args = host
+        .uav_buffer(if count_gate_on() { 36 } else { 32 })
+        .ok_or_else(windows::core::Error::empty)?;
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
@@ -172,7 +192,47 @@ pub(crate) fn done(list: &HostList) {
 
 #[cfg(test)]
 mod tests {
-    use super::batches;
+    use super::{COUNT_AT, DISPATCH_AT, DRAW_AT, SOURCE, batches};
+
+    #[test]
+    fn count_gate_offset_does_not_overlap_indirect_commands() {
+        assert_eq!(DISPATCH_AT, 0);
+        assert_eq!(DRAW_AT, 16);
+        assert_eq!(COUNT_AT, 32);
+        assert_eq!(COUNT_AT % 4, 0);
+        assert!(SOURCE.contains("args.Store(32, groups != 0u ? 1u : 0u)"));
+    }
+
+    #[test]
+    fn baseline_and_count_gate_shader_compile_with_d3dcompiler() {
+        for enabled in [false, true] {
+            let code = if enabled {
+                format!("#define I56_COUNT_GATE 1\n{SOURCE}")
+            } else {
+                SOURCE.to_owned()
+            };
+            let mut compiled: Option<super::ID3DBlob> = None;
+            let mut errors: Option<super::ID3DBlob> = None;
+            // SAFETY: compiler reads `code` for the duration of this call.
+            let result = unsafe {
+                super::D3DCompile(
+                    code.as_ptr().cast(),
+                    code.len(),
+                    windows::core::s!("mesh_args_test"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut compiled,
+                    Some(&mut errors),
+                )
+            };
+            assert!(result.is_ok(), "mesh args count gate enabled={enabled}: {result:?}");
+            assert!(compiled.is_some());
+        }
+    }
 
     #[test]
     fn mesh_group_slices_cover_every_group_without_truncation() {
