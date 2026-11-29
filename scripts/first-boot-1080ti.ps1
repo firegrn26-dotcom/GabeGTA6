@@ -54,6 +54,7 @@ param(
     [switch]$MeshArgsSharedRead,
     [switch]$PixCapture,
     [string]$PixDllPath = '',
+    [ValidateRange(0, 90)][int]$PixAutoAfterSeconds = 0,
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
@@ -101,6 +102,8 @@ function New-Cp02eLaunchOptions {
         [bool]$GpuNullCompute = $false,
         [bool]$MeshArgsSharedRead = $false,
         [string]$PixGpuCapturerDll = '',
+        [int]$PixAutoAfterSeconds = 0,
+        [string]$PixAutoFramePath = '',
         [bool]$CountGate = $false,
         [bool]$BatchArgs = $false,
         [bool]$BatchCountGate = $false,
@@ -157,6 +160,10 @@ function New-Cp02eLaunchOptions {
     if ($GpuNullCompute) { $options.More.VICTORY_GPU_NULL_COMPUTE = '1' }
     if ($MeshArgsSharedRead) { $options.More.VICTORY_MESH_ARGS_SHARED_READ = '1' }
     if ($PixGpuCapturerDll) { $options.More.VICTORY_PIX_GPU_CAPTURER_DLL = $PixGpuCapturerDll }
+    if ($PixAutoAfterSeconds -gt 0) {
+        $options.More.VICTORY_PIX_AUTO_DELAY_SECONDS = [string]$PixAutoAfterSeconds
+        $options.More.VICTORY_PIX_AUTO_FRAME_FILE = $PixAutoFramePath
+    }
     if ($CountGate) { $options.More.VICTORY_MESH_COUNT_GATE = '1' }
     if ($BatchArgs) { $options.More.VICTORY_MESH_BATCH_ARGS = '1' }
     if ($BatchCountGate) { $options.More.VICTORY_MESH_BATCH_COUNT_GATE = '1' }
@@ -253,11 +260,13 @@ if ($SelfTest) {
     $pixGpuCapturerFixture = 'C:\Program Files\Microsoft PIX\2611.19\x64\WinPixGpuCapturer.dll'
     $pixBaseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $pixOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -PixGpuCapturerDll $pixGpuCapturerFixture -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $pixAutoFrameFixture = 'X:\private-pix-DO-NOT-UPLOAD\gpu-frame.wpix'
+    $pixAutoOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -PixGpuCapturerDll $pixGpuCapturerFixture -PixAutoAfterSeconds 60 -PixAutoFramePath $pixAutoFrameFixture -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $longOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 240 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
-            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $batchGateOptions, $workOptions, $commandsOptions, $denseOptions, $targetOptions, $controlOptions, $nullBaseOptions, $nullControlOptions, $sharedReadBaseOptions, $sharedReadOptions, $pixBaseOptions, $pixOptions, $longOptions)) {
+            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $batchGateOptions, $workOptions, $commandsOptions, $denseOptions, $targetOptions, $controlOptions, $nullBaseOptions, $nullControlOptions, $sharedReadBaseOptions, $sharedReadOptions, $pixBaseOptions, $pixOptions, $pixAutoOptions, $longOptions)) {
         if ([math]::Abs($options.MinFreeGB - $expectedMinFreeGB) -gt 0.0000001 -or
             $options.GuardPollSeconds -ne 1) {
             throw 'CP-02I I4.6 all bounded first-boot test profiles must use exactly 500 MiB and 1-second polling.'
@@ -450,6 +459,19 @@ if ($SelfTest) {
     foreach ($key in $pixBaseOptions.More.Keys) {
         if ($pixOptions.More[$key] -ne $pixBaseOptions.More[$key]) {
             throw "I6.7 PIX capture unexpectedly changed $key"
+        }
+    }
+    if ($pixAutoOptions.More.VICTORY_PIX_AUTO_FRAME_FILE -ne $pixAutoFrameFixture -or
+        $pixAutoOptions.More.VICTORY_PIX_AUTO_DELAY_SECONDS -ne '60' -or
+        $pixAutoOptions.More.Count -ne ($pixOptions.More.Count + 2) -or
+        $pixAutoOptions.MinFreeGB -ne $expectedMinFreeGB -or
+        $pixAutoOptions.GuardPollSeconds -ne 1 -or
+        $pixAutoOptions.MaxSeconds -ne 120) {
+        throw 'I6.8 automatic PIX profile must add only a bounded frame file/timer, preserving the RAM watchdog.'
+    }
+    foreach ($key in $pixOptions.More.Keys) {
+        if ($pixAutoOptions.More[$key] -ne $pixOptions.More[$key]) {
+            throw "I6.8 automatic PIX capture unexpectedly changed $key"
         }
     }
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
@@ -653,6 +675,7 @@ $metadata = @(
     "I6.6 combined indirect mesh-argument read state: $([bool]$MeshArgsSharedRead)",
     "I6.7 PIX GPU capture requested: $([bool]$PixCapture)",
     "I6.7 selected installed PIX capturer (empty when off): $PixDllPath",
+    "I6.8 PIX automatic frame capture delay in seconds (0=off): $PixAutoAfterSeconds",
     "I5.6 GPU zero-work count gate: $([bool]$MeshCountGate)",
     "I5.7 mesh-output buffer (MiB): $MeshOutputMB",
     "I5.8 batched GPU mesh arguments: $([bool]$MeshBatchArgs)",
@@ -730,6 +753,9 @@ if ($Run -and $MeshArgsSharedRead -and (-not $MeshBatchArgs -or -not $DredFaults
 }
 if ($Run -and $PixCapture -and (-not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuEmptyControls -or $GpuNullCompute -or $D3D12BackgroundOff -or $TargetComputeHash -or $MeshArgsSharedRead -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or -not $MeshBatchArgs -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120)) {
     throw 'I6.7 PIX needs a 120-second Safe + DRED faults-only + batched 512-MiB mesh run, without simultaneous timestamp, WPR or performance experiments.'
+}
+if ($Run -and $PixAutoAfterSeconds -gt 0 -and (-not $PixCapture -or $PixAutoAfterSeconds -lt 10)) {
+    throw 'I6.8 automated PIX frame requires -PixCapture and a 10-90 second delay.'
 }
 if ($Run -and $D3D12BackgroundOff -and (-not $DredFaults -or -not $GpuHotspots -or $Performance -or $WprTraceGuard -or $GpuSpans)) {
     throw 'I6.4 background experiment requires Safe + DRED faults-only GPU hotspots without WPR or GPU spans.'
@@ -827,6 +853,9 @@ if ($GpuNullCompute) {
 if ($PixCapture) {
     Write-Warning 'I6.7 PIX GPU capture: the loaded capture DLL and recording can substantially affect GPU/CPU memory, VRAM and frame time. Not a comparable FPS run; capture one frame and keep proprietary .wpix files local.'
 }
+if ($PixAutoAfterSeconds -gt 0) {
+    Write-Warning "I6.8 automatically asks PIX to capture exactly one upcoming GPU frame $PixAutoAfterSeconds seconds after host startup. A .wpix file may contain proprietary game resources and must not be shared."
+}
 if ($GpuMeshPhases) {
     Write-Warning 'CP-02I I5.4 additionally timestamps bounded mesh-emulator stages; not a performance optimization or a comparable FPS benchmark.'
 }
@@ -873,6 +902,7 @@ if ($GpuEmptyControls) { $mode += ' + I6.4 empty GPU timestamp controls' }
 if ($GpuNullCompute) { $mode += ' + I6.5 resource-free compute Dispatch control' }
 if ($MeshArgsSharedRead) { $mode += ' + I6.6 combined indirect read state' }
 if ($PixCapture) { $mode += ' + I6.7 PIX GPU capture attach' }
+if ($PixAutoAfterSeconds -gt 0) { $mode += " + I6.8 automatic PIX frame after $PixAutoAfterSeconds seconds" }
 if ($GpuMeshPhases) { $mode += ' + I5.4 indirect mesh phase breakdown' }
 if ($MeshCountGate) { $mode += ' + I5.6 GPU zero-work count gate' }
 if ($MeshOutputMB -ne 64) { $mode += " + I5.7 mesh output $MeshOutputMB MiB" }
@@ -882,11 +912,22 @@ if ($MeshWorkCensus) { $mode += ' + I5.9 GPU work census + manual prologue marke
 if ($MeshCommands) { $mode += ' + I6.1 emitted mesh command census + automatic frame fingerprints' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
+$pixAutoFramePath = ''
+if ($PixAutoAfterSeconds -gt 0) {
+    # Keep binary game frame captures outside the /game shareable-log folder.
+    # The user alone retains this private folder; controller ZIP excludes it.
+    $pixPrivateDir = Join-Path (Split-Path -Parent $LogDir) 'private-pix-DO-NOT-UPLOAD'
+    New-Item -ItemType Directory -Path $pixPrivateDir -Force | Out-Null
+    $pixAutoFramePath = Join-Path $pixPrivateDir 'gpu-frame.wpix'
+    if (Test-Path -LiteralPath $pixAutoFramePath) {
+        throw "I6.8 refuses to overwrite an existing private PIX capture: $pixAutoFramePath"
+    }
+}
 $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch

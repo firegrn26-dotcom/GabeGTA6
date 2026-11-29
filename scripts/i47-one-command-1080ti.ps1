@@ -19,6 +19,7 @@ param(
     [switch]$MeshArgsSharedRead,
     [switch]$PixCapture,
     [string]$PixDllPath = '',
+    [ValidateRange(0, 90)][int]$PixAutoAfterSeconds = 0,
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
@@ -35,7 +36,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $PixCapture -or $PixDllPath -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $PixCapture -or $PixDllPath -or $PixAutoAfterSeconds -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -64,6 +65,12 @@ if ($D3D12BackgroundOff -and ($Wpr -or $Performance -or -not $DredFaults -or -no
 }
 if ($PixDllPath -and -not $PixCapture) {
     throw 'I6.7 -PixDllPath is only used with -PixCapture.'
+}
+if ($PixAutoAfterSeconds -gt 0 -and -not $PixCapture) {
+    throw 'I6.8 -PixAutoAfterSeconds requires -PixCapture.'
+}
+if ($PixAutoAfterSeconds -gt 0 -and $PixAutoAfterSeconds -lt 10) {
+    throw 'I6.8 -PixAutoAfterSeconds needs at least 10 seconds for GPU initialization.'
 }
 if ($PixCapture -and ($Wpr -or $Performance -or -not $DredFaults -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuEmptyControls -or $GpuNullCompute -or $D3D12BackgroundOff -or $TargetComputeHash -or $MeshArgsSharedRead -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or -not $MeshBatchArgs -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120)) {
     throw 'I6.7 -PixCapture requires 120 s Safe + -DredFaults -MeshBatchArgs -MeshOutputMB 512, without other GPU instrumentation, WPR or performance experiments.'
@@ -157,6 +164,7 @@ try {
     Write-Host "I6.5 resource-free compute Dispatch controls: $(if ($GpuNullCompute) { 'ON (actual PSO/Dispatch; experimental, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I6.6 combined indirect mesh-argument read state: $(if ($MeshArgsSharedRead) { 'ON (experimental FPS A/B)' } else { 'off (reference)' })"
     Write-Host "I6.7 PIX GPU capture attach: $(if ($PixCapture) { 'ON (external installed PIX DLL; not an FPS benchmark)' } else { 'off (reference)' })"
+    Write-Host "I6.8 automatic PIX GPU frame capture delay (0=off): $PixAutoAfterSeconds seconds"
     Write-Host "I5.6 GPU zero-group count gate: $(if ($MeshCountGate) { 'ON (experimental performance A/B)' } else { 'off (reference)' })"
     Write-Host "I5.8 batched mesh arguments: $(if ($MeshBatchArgs) { 'ON (up to 64 slices per argument dispatch)' } else { 'off (I5.7 reference)' })"
     Write-Host "I6.0 batched zero-work command counts: $(if ($MeshBatchCountGate) { 'ON (experimental; both indirect commands read GPU count)' } else { 'off (I5.8 reference)' })"
@@ -188,6 +196,7 @@ try {
     if ($MeshArgsSharedRead) { $launch.MeshArgsSharedRead = $true }
     if ($PixCapture) { $launch.PixCapture = $true }
     if ($PixDllPath) { $launch.PixDllPath = $PixDllPath }
+    if ($PixAutoAfterSeconds -gt 0) { $launch.PixAutoAfterSeconds = $PixAutoAfterSeconds }
     if ($MeshCountGate) { $launch.MeshCountGate = $true }
     if ($MeshBatchArgs) { $launch.MeshBatchArgs = $true }
     if ($MeshBatchCountGate) { $launch.MeshBatchCountGate = $true }
@@ -271,6 +280,16 @@ try {
     # The user only uploads this small bundle, never the multi-GB private ETL.
     # Package after closing the transcript so PowerShell 5.1 can read it.
     try {
+        if ($PixAutoAfterSeconds -gt 0) {
+            $pixPrivateFolder = Join-Path $LogDir 'private-pix-DO-NOT-UPLOAD'
+            $pixCaptureFile = Join-Path $pixPrivateFolder 'gpu-frame.wpix'
+            if (Test-Path -LiteralPath $pixCaptureFile -PathType Leaf) {
+                $pixCaptureInfo = Get-Item -LiteralPath $pixCaptureFile
+                Write-Host "I6.8 private PIX capture: $pixCaptureFile ($($pixCaptureInfo.Length) bytes; DO NOT UPLOAD)" -ForegroundColor Green
+            } else {
+                Write-Warning "I6.8 no .wpix file created. Check game stderr for CaptureNextFrame HRESULT: $pixPrivateFolder"
+            }
+        }
         $shareFiles = @($gameLogs)
         $consoleLog = Join-Path $LogDir 'I47-console.log'
         if (Test-Path -LiteralPath $consoleLog -PathType Leaf) { $shareFiles += $consoleLog }
