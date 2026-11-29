@@ -12,6 +12,7 @@ param(
     [switch]$GpuHotspots,
     [switch]$GpuMeshPhases,
     [switch]$MeshCountGate,
+    [switch]$MeshBatchArgs,
     [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
     [ValidateRange(30, 120)][int]$MaxSeconds = 90,
     [string]$LogDir = ''
@@ -23,7 +24,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchArgs -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -33,6 +34,10 @@ if ($SelfTest) {
     }
     Write-Host 'CP-02I I4.7 PS5.1 self-test PASS (no game, WPR, UAC or IFEO changes)'
     return
+}
+
+if ($MeshBatchArgs -and $MeshCountGate) {
+    throw 'I5.8 batched mesh arguments and I5.6 CountGate use incompatible argument layouts; select only one.'
 }
 
 if ($Wpr -and $Performance) {
@@ -96,6 +101,7 @@ try {
     Write-Host "I5.2/I5.3 GPU command/pipeline hotspots: $(if ($GpuHotspots) { 'ON (1/16 host lists; diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.4 indirect mesh phase breakdown: $(if ($GpuMeshPhases) { 'ON (bounded; extra GPU timestamps)' } else { 'off' })"
     Write-Host "I5.6 GPU zero-group count gate: $(if ($MeshCountGate) { 'ON (experimental performance A/B)' } else { 'off (reference)' })"
+    Write-Host "I5.8 batched mesh arguments: $(if ($MeshBatchArgs) { 'ON (up to 64 slices per argument dispatch)' } else { 'off (I5.7 reference)' })"
     Write-Host "I5.7 mesh output buffer: $MeshOutputMB MiB $(if ($MeshOutputMB -eq 64) { '(reference)' } else { '(opt-in capacity experiment)' })"
     Write-Host "I4.9 DRED A/B mode: $(if ($DredFaults) { 'faults-only (no auto-breadcrumbs)' } else { 'light (historical auto-breadcrumbs)' })" 
     Write-Host "Logs: $LogDir"
@@ -115,6 +121,7 @@ try {
     if ($GpuHotspots) { $launch.GpuHotspots = $true }
     if ($GpuMeshPhases) { $launch.GpuMeshPhases = $true }
     if ($MeshCountGate) { $launch.MeshCountGate = $true }
+    if ($MeshBatchArgs) { $launch.MeshBatchArgs = $true }
     if ($MeshOutputMB -ne 64) { $launch.MeshOutputMB = $MeshOutputMB }
 
     if ($Wpr) {

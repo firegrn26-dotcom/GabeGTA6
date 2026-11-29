@@ -3542,6 +3542,11 @@ impl State {
         stride: u32,
         max: u32,
     ) -> bool {
+        // I5.8 remains a separate opt-in path: the I5.7 reference, including
+        // its exact single-slice command/barrier sequence, is unchanged.
+        if crate::mesh_args::batch_args_on() {
+            return self.mesh_as_compute_indirect_batched(list, p, m, bounded, at, stride, max);
+        }
         let Some((buffer, size)) = mesh_out() else {
             return false;
         };
@@ -3664,6 +3669,156 @@ impl State {
             if !drawn {
                 return i > 0;
             }
+            }
+        }
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.drew(list, Some(p));
+        self.drew(list, Some(&m.compute));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// I5.8: produce up to 64 GPU-generated dispatch/draw argument pairs in
+    /// one shader dispatch. Each draw still follows its compute slice and
+    /// buffer barrier; only the repeated *argument* shader, input transition,
+    /// and argument-buffer transition are combined. No CPU title-record read.
+    #[allow(clippy::too_many_arguments)]
+    fn mesh_as_compute_indirect_batched(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        m: &crate::pipeline::host::MeshAsCompute,
+        bounded: &ID3D12Resource,
+        at: u64,
+        stride: u32,
+        max: u32,
+    ) -> bool {
+        let Some((buffer, size)) = mesh_out() else {
+            return false;
+        };
+        let capacity = (size / (u64::from(m.group_dwords.max(1)) * 4)).min(65_535) as u32;
+        if capacity == 0 {
+            once!("a mesh group's records do not fit the buffer for them: the mesh dispatch is dropped");
+            return false;
+        }
+        let (Some(dispatch), Some(draw)) = (host_signature(2, 12), host_signature(0, 16)) else {
+            return false;
+        };
+        list.keep(buffer);
+        // SAFETY: live buffers.
+        let (gpu, records) = unsafe { (buffer.GetGPUVirtualAddress(), bounded.GetGPUVirtualAddress()) };
+        let out = m
+            .compute
+            .stages
+            .first()
+            .and_then(|s| s.root_uavs.iter().find(|r| r.0 == victory_shader::emit::SLOT_MESH_OUT))
+            .map(|r| r.1);
+        let first_word = compute_word(&m.compute, victory_shader::emit::USER_MESH_GROUP_BASE);
+        let l = &list.list;
+        let slices = 65_535u32.div_ceil(capacity);
+        #[cfg(feature = "diagnostics")]
+        let phases = {
+            let potential_slices = max.saturating_mul(slices);
+            let phases = list.profile_mesh_slices(potential_slices);
+            if list.mesh_phase_diagnostics() {
+                MESH_PHASE_CENSUS[0].fetch_add(1, Ordering::Relaxed);
+                MESH_PHASE_CENSUS[1].fetch_add(u64::from(potential_slices), Ordering::Relaxed);
+                MESH_PHASE_MAX_SLICES.fetch_max(u64::from(potential_slices), Ordering::Relaxed);
+                MESH_PHASE_CENSUS[if phases { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            }
+            phases
+        };
+        let arguments = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        let read = D3D12_RESOURCE_STATES(arguments.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(if phases { format!("phase batched mesh args {max} as compute") } else { format!("indirect batched mesh {max} as compute") }, false));
+
+        for i in 0..max {
+            let record = records + at + u64::from(i) * u64::from(stride);
+            for first_slice in (0..slices).step_by(crate::mesh_args::BATCH_LIMIT as usize) {
+                let n = (slices - first_slice).min(crate::mesh_args::BATCH_LIMIT);
+                let group_base = first_slice * capacity;
+                #[cfg(feature = "diagnostics")]
+                if phases && (i > 0 || first_slice > 0) {
+                    list.note_op(|| self.op_text(format!("phase batched mesh args {max} as compute"), false));
+                }
+                // SAFETY: the clamp leaves the argument record in the
+                // INDIRECT_ARGUMENT state; its one shader read serves the
+                // entire batch, then the original state is restored.
+                unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, arguments, read)]) };
+                let args = crate::mesh_args::write_batch(list, record, m.max_primitives, capacity, group_base, n);
+                // SAFETY: as above.
+                unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, read, arguments)]) };
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                let Some(args) = args else {
+                    return i > 0;
+                };
+
+                for j in 0..n {
+                    let slice_base = group_base + j * capacity;
+                    let arg_at = u64::from(j) * crate::mesh_args::BATCH_STRIDE;
+                    std::mem::swap(&mut self.compute, &mut self.graphics);
+                    let bound = self.bind(list, &m.compute, true);
+                    std::mem::swap(&mut self.compute, &mut self.graphics);
+                    if !bound {
+                        crate::mesh_args::done(list);
+                        return i > 0;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    if phases {
+                        list.note_op(|| self.op_text(format!("phase mesh compute {max} as compute"), false));
+                    }
+                    // SAFETY: each indirect record is within the shared
+                    // 2-KiB arguments buffer; compute/draw use distinct slots
+                    // that the earlier argument shader already wrote.
+                    unsafe {
+                        if let Some(param) = out {
+                            l.SetComputeRootUnorderedAccessView(param, gpu);
+                        }
+                        if let Some((param, word)) = first_word {
+                            l.SetComputeRoot32BitConstant(param, slice_base, word);
+                        }
+                        l.ExecuteIndirect(&dispatch, 1, args, arg_at + crate::mesh_args::DISPATCH_AT, None, 0);
+                        l.ResourceBarrier(&[crate::host::transition(
+                            buffer,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    }
+                    let drawn = self.prepare_for(list, false, true);
+                    #[cfg(feature = "diagnostics")]
+                    if phases {
+                        list.note_op(|| self.op_text(format!("phase mesh draw {max} as compute"), false));
+                    }
+                    if drawn {
+                        self.mesh_scissor(list, true);
+                        // SAFETY: as above; same graphics state and mesh
+                        // output buffer as the I5.7 reference path.
+                        unsafe {
+                            l.SetGraphicsRootShaderResourceView(m.records, gpu);
+                            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                            l.ExecuteIndirect(&draw, 1, args, arg_at + crate::mesh_args::DRAW_AT, None, 0);
+                        }
+                        self.mesh_scissor(list, false);
+                    }
+                    // SAFETY: let the next compute slice overwrite the same
+                    // mesh-output buffer only after this draw has read it.
+                    unsafe {
+                        l.ResourceBarrier(&[crate::host::transition(
+                            buffer,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    }
+                    if !drawn {
+                        crate::mesh_args::done(list);
+                        return i > 0;
+                    }
+                }
+                crate::mesh_args::done(list);
             }
         }
         if self.topology_set {
