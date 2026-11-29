@@ -72,6 +72,12 @@ try {
     # Preserve every helper and plugin expected by the installed Log.cmd.
     Get-ChildItem -LiteralPath $source -Force -ErrorAction Stop |
         Copy-Item -Destination $staged -Recurse -Force -ErrorAction Stop
+    # Some ADK Log.cmd versions refer to ..\xperf.exe rather than using PATH.
+    # Keep that relative lookup inside our own trace folder too.
+    $wptXperf = Join-Path (Split-Path -Path $source -Parent) 'xperf.exe'
+    if (Test-Path -LiteralPath $wptXperf -PathType Leaf) {
+        Copy-Item -LiteralPath $wptXperf -Destination (Join-Path $TraceDir 'xperf.exe') -ErrorAction Stop
+    }
     $logCmd = Join-Path $staged 'Log.cmd'
     if (-not (Test-Path -LiteralPath $logCmd -PathType Leaf)) {
         throw 'GPUView Log.cmd did not copy into the private staging directory.'
