@@ -83,7 +83,7 @@ pub fn run(file: &Path) -> Result<()> {
             println!("    additional_loop_candidates: {}", summary.loops.len() - 16);
         }
         let mut ranked: Vec<_> = summary.opcodes.into_iter().collect();
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         println!("  top_opcodes:");
         for (name, count) in ranked.iter().take(24) {
             println!("    {name}: {count}");
