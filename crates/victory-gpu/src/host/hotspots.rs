@@ -7,6 +7,8 @@
 //! commands and building the command descriptions have a measurable cost.
 //! I5.3 additionally accumulates intervals by pipeline, since a thousand
 //! short calls can dominate a frame without one appearing in the top six.
+//! I5.5 also reports the three I5.4 mesh phases independently of that
+//! top-eight ranking; otherwise even a completed phase sample can be hidden.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +19,7 @@ pub(super) const STAMPS: u32 = 1024;
 const EVERY: u64 = 16;
 const TOP: usize = 6;
 const TOP_TOTAL: usize = 8;
+const TOP_PHASE_PIPELINES: usize = 3;
 /// Bounded across all lists completed in the same reporting window.
 const MAX_PIPELINES: usize = 1024;
 /// I5.4: at most two extra GPU timestamps per profiled mesh slice. The rest
@@ -66,6 +69,7 @@ struct Window {
     by_pipeline: BTreeMap<String, Total>,
     unranked_intervals: u64,
     unranked_ms: f64,
+    mesh_phases: [Total; 3],
 }
 
 #[derive(Clone)]
@@ -90,7 +94,27 @@ static WINDOW: Mutex<Window> = Mutex::new(Window {
     by_pipeline: BTreeMap::new(),
     unranked_intervals: 0,
     unranked_ms: 0.0,
+    mesh_phases: [const { Total { calls: 0, ms: 0.0, max_ms: 0.0 } }; 3],
 });
+
+const MESH_PHASE_NAMES: [&str; 3] = ["arguments", "compute", "draw"];
+const MESH_PHASE_PREFIXES: [&str; 3] = [
+    "phase mesh arguments [",
+    "phase mesh compute [",
+    "phase mesh draw [",
+];
+
+fn mesh_phase(note: &str) -> Option<usize> {
+    if note.starts_with("phase mesh args ") {
+        Some(0)
+    } else if note.starts_with("phase mesh compute ") {
+        Some(1)
+    } else if note.starts_with("phase mesh draw ") {
+        Some(2)
+    } else {
+        None
+    }
+}
 
 fn compact(note: &str) -> String {
     // `op_text` can also contain a large set of root-descriptor values. The
@@ -157,6 +181,12 @@ impl Window {
         }
         self.intervals += 1;
         self.ticks_ms += ms;
+        if let Some(phase) = mesh_phase(description) {
+            let total = &mut self.mesh_phases[phase];
+            total.calls += 1;
+            total.ms += ms;
+            total.max_ms = total.max_ms.max(ms);
+        }
         let key = pipeline_key(description);
         if let Some(total) = self.by_pipeline.get_mut(&key) {
             total.calls += 1;
@@ -218,7 +248,7 @@ pub(super) fn line() {
     );
     let mut totals: Vec<_> = window.by_pipeline.into_iter().collect();
     totals.sort_by(|a, b| b.1.ms.total_cmp(&a.1.ms).then_with(|| a.0.cmp(&b.0)));
-    for (rank, (pipeline, total)) in totals.into_iter().take(TOP_TOTAL).enumerate() {
+    for (rank, (pipeline, total)) in totals.iter().take(TOP_TOTAL).enumerate() {
         tracing::info!(
             rank = rank + 1,
             calls = total.calls,
@@ -229,11 +259,41 @@ pub(super) fn line() {
             "I5.3 aggregate GPU pipeline"
         );
     }
+    if mesh_phases_on() {
+        let [args, compute, draw] = &window.mesh_phases;
+        tracing::info!(
+            arguments_calls = args.calls,
+            arguments_gpu_ms = format_args!("{:.3}", args.ms),
+            compute_calls = compute.calls,
+            compute_gpu_ms = format_args!("{:.3}", compute.ms),
+            draw_calls = draw.calls,
+            draw_gpu_ms = format_args!("{:.3}", draw.ms),
+            "I5.5 all sampled indirect mesh phases (independent of top eight; GPU time includes barriers)"
+        );
+        for (phase, prefix) in MESH_PHASE_PREFIXES.iter().enumerate() {
+            for (rank, (pipeline, total)) in totals
+                .iter()
+                .filter(|(pipeline, _)| pipeline.starts_with(prefix))
+                .take(TOP_PHASE_PIPELINES)
+                .enumerate()
+            {
+                tracing::info!(
+                    stage = MESH_PHASE_NAMES[phase],
+                    rank = rank + 1,
+                    calls = total.calls,
+                    gpu_ms_sum = format_args!("{:.3}", total.ms),
+                    gpu_ms_max = format_args!("{:.3}", total.max_ms),
+                    pipeline = %pipeline,
+                    "I5.5 top sampled mesh phase pipeline (top three per stage)"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Slow, Window, compact, keep_top, pipeline_key, reserve_mesh_slices, MAX_PIPELINES, TOP};
+    use super::{Slow, Window, compact, keep_top, pipeline_key, reserve_mesh_slices, MAX_PIPELINES, TOP, TOP_TOTAL};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
@@ -285,7 +345,24 @@ mod tests {
         assert_eq!(w.by_pipeline[&format!("phase mesh compute {shader}")].ms, 2.0);
         assert_eq!(w.by_pipeline[&format!("phase mesh draw {shader}")].ms, 3.0);
         assert_eq!(w.ticks_ms, 5.5);
+        assert_eq!(w.mesh_phases[0].ms, 0.5);
+        assert_eq!(w.mesh_phases[1].ms, 2.0);
+        assert_eq!(w.mesh_phases[2].ms, 3.0);
         assert!(!w.by_pipeline.keys().any(|key| key.contains("root address")));
+    }
+
+    #[test]
+    fn phase_totals_survive_many_more_expensive_non_mesh_pipelines() {
+        let mut w = Window::default();
+        for i in 0..20 {
+            w.add(i, 100.0, &format!("dispatch 1x1x1 [compute {i:016x}]"));
+        }
+        w.add(99, 0.25, "phase mesh args 1 [mesh aaaa, pixel bbbb]");
+        w.add(99, 0.5, "phase mesh compute 1 [mesh aaaa, pixel bbbb]");
+        w.add(99, 0.75, "phase mesh draw 1 [mesh aaaa, pixel bbbb]");
+        assert_eq!(w.mesh_phases.iter().map(|x| x.calls).collect::<Vec<_>>(), [1, 1, 1]);
+        assert_eq!(w.mesh_phases.iter().map(|x| x.ms).collect::<Vec<_>>(), [0.25, 0.5, 0.75]);
+        assert!(w.by_pipeline.values().filter(|v| v.ms > 1.0).count() > TOP_TOTAL);
     }
 
     #[test]

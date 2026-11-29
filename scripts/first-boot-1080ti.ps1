@@ -80,6 +80,7 @@ function New-Cp02eLaunchOptions {
         [bool]$CardSpans = $false,
         [bool]$CardHotspots = $false,
         [bool]$MeshPhases = $false,
+        [bool]$ExtendedGuard = $false,
         [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
@@ -108,6 +109,7 @@ function New-Cp02eLaunchOptions {
             VICTORY_FPS_HEARTBEAT = '1'
         }
     }
+    if ($ExtendedGuard) { $options.MinFreeGB = 4.0 }
     if ($DredFaults) { $options.More.VICTORY_D3D12_DRED = 'faults' }
     if ($CardSpans) { $options.More.VICTORY_CARD_SPANS = '1' }
     if ($CardHotspots) { $options.More.VICTORY_CARD_HOTSPOTS = '1' }
@@ -182,6 +184,7 @@ if ($SelfTest) {
     $gpuSpansOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardSpans $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $gpuHotspotsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $gpuMeshOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
+    $longMeshOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -ExtendedGuard $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
@@ -239,6 +242,15 @@ if ($SelfTest) {
         $gpuMeshOptions.GuardPollSeconds -ne $gpuHotspotsOptions.GuardPollSeconds -or
         $gpuMeshOptions.MaxSeconds -ne $gpuHotspotsOptions.MaxSeconds) {
         throw 'I5.4 mesh phases must add only one variable and preserve I5.3 safety bounds.'
+    }
+    if ($longMeshOptions.MaxSeconds -ne 120 -or $longMeshOptions.MinFreeGB -ne 4.0 -or
+        $longMeshOptions.GuardPollSeconds -ne 1 -or -not $longMeshOptions.ContainsKey('Safe') -or
+        $longMeshOptions.More.VICTORY_MESH_PHASES -ne '1' -or
+        $longMeshOptions.More.VICTORY_CARD_HOTSPOTS -ne '1' -or
+        $longMeshOptions.More.VICTORY_D3D12_DRED -ne 'faults' -or
+        $longMeshOptions.More.Count -ne $gpuMeshOptions.More.Count -or
+        $longMeshOptions.More.VICTORY_WINDOW_BUDGET_MB -ne '2048') {
+        throw 'I5.5 120-second mesh test must preserve Safe diagnostic mode and use a 4-GiB / 1-second RAM guard.'
     }
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
@@ -403,7 +415,7 @@ $metadata = @(
     "I5.2 sampled GPU command hotspots: $([bool]$GpuHotspots)",
     "I5.3 sampled pipeline GPU-time totals: $([bool]$GpuHotspots)",
     "I5.4 sampled indirect mesh phases: $([bool]$GpuMeshPhases)",
-    'I4.6 free-RAM watchdog limit (MiB): 500 (all bounded test modes)',
+    "I4.6 free-RAM watchdog limit (MiB): $(if ($MaxSeconds -gt 90 -and $GpuMeshPhases) { 4096 } else { 500 })",
     'I4.6 free-RAM watchdog poll interval (seconds): 1',
     "GPU cache: $env:VICTORY_CACHE_DIR",
     "Save data: $env:VICTORY_DATA_DIR",
@@ -453,6 +465,13 @@ if ($Run -and $GpuHotspots -and ($Performance -or $WprTraceGuard -or -not $DredF
 }
 if ($Run -and $GpuMeshPhases -and -not $GpuHotspots) {
     throw '-GpuMeshPhases requires -GpuHotspots and the existing safe I5.3 profile.'
+}
+if ($Run -and $GpuMeshPhases -and $MaxSeconds -gt 120) {
+    throw 'I5.5 mesh phase diagnosis is bounded to at most 120 seconds.'
+}
+if ($Run -and $GpuMeshPhases -and $MaxSeconds -gt 90 -and (-not $GpuHotspots -or
+    -not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans)) {
+    throw 'I5.5 91-120 seconds requires Safe + -DredFaults -GpuHotspots -GpuMeshPhases, without WPR or -GpuSpans.'
 }
 if ($Run -and $PressureMap -and (-not $OwnerCensus -or $WindowBudgetMB -ne 2048 -or
     $Performance -or $WindowGrid1M -or $CoveringWindows -or $MemoryPolicy)) {
@@ -531,7 +550,11 @@ if ($GpuMeshPhases) {
 if ($WprTraceGuard) {
     Write-Warning 'CP-02I I4.5 WPR: the game watchdog is 500 MiB/1 s, but the separate elevated WPR recorder still stops tracing at under 6 GiB free RAM. This is not an FPS benchmark.'
 }
-Write-Warning 'CP-02I I4.6: all bounded tests stop when free physical RAM falls below 500 MiB, checked every 1 s. DANGER: Windows can freeze, page heavily or run out of memory between samples. Save other work before running; no guarantee of OS safety.'
+if ($MaxSeconds -gt 90 -and $GpuMeshPhases) {
+    Write-Warning 'CP-02I I5.5: extended test stops below 4 GiB free physical RAM (1-s polling). DANGER: Windows can still freeze/page between samples. No OS safety guarantee.'
+} else {
+    Write-Warning 'CP-02I I4.6: bounded test stops below 500 MiB free physical RAM, checked every 1 s. DANGER: Windows can freeze, page heavily or run out of memory between samples. Save other work before running; no guarantee of OS safety.'
+}
 $mode = if ($WindowGrid1M) { 'Performance + CP-02H 1-MiB sized windows' } elseif ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
 if ($WindowBudgetMB -gt 0) { $mode += " + I3 CPU window budget $WindowBudgetMB MiB" }
 if ($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus -or $PressureMap) { $mode += ' + I4 memory census' }
@@ -551,7 +574,7 @@ $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -ExtendedGuard ([bool]($GpuMeshPhases -and $MaxSeconds -gt 90)) `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch

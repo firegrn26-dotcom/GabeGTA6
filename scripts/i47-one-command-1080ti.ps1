@@ -11,7 +11,7 @@ param(
     [switch]$GpuSpans,
     [switch]$GpuHotspots,
     [switch]$GpuMeshPhases,
-    [ValidateRange(30, 90)][int]$MaxSeconds = 90,
+    [ValidateRange(30, 120)][int]$MaxSeconds = 90,
     [string]$LogDir = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -44,6 +44,10 @@ if ($GpuHotspots -and ($Wpr -or $Performance -or -not $DredFaults -or $GpuSpans)
 }
 if ($GpuMeshPhases -and -not $GpuHotspots) {
     throw 'I5.4 -GpuMeshPhases requires -GpuHotspots (and the existing Safe + -DredFaults profile).'
+}
+if ($MaxSeconds -gt 90 -and (-not $GpuMeshPhases -or -not $GpuHotspots -or -not $DredFaults -or
+    $Performance -or $Wpr -or $GpuSpans)) {
+    throw 'I5.5 91-120 seconds requires Safe + -DredFaults -GpuHotspots -GpuMeshPhases, without WPR or -GpuSpans.'
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -85,7 +89,11 @@ try {
     }
 
     Write-Host "I4.7 bounded diagnostic: game only in this NON-ADMIN console; host $hostExe"
-    Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
+    if ($MaxSeconds -gt 90) {
+        Write-Host 'Free physical RAM watchdog: 4 GiB, checked every 1 second (extended I5.5 test).'
+    } else {
+        Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
+    }
     Write-Host "I5.0 renderer mode: $(if ($Performance) { 'PERFORMANCE (opt-in, experimental)' } else { 'Safe (reference)' })" 
     Write-Host "I5.1 GPU timestamps: $(if ($GpuSpans) { 'ON (diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.2/I5.3 GPU command/pipeline hotspots: $(if ($GpuHotspots) { 'ON (1/16 host lists; diagnostic, not an FPS benchmark)' } else { 'off' })"
