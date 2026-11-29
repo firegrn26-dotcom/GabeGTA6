@@ -1413,7 +1413,15 @@ pub(crate) struct HostList {
     /// With `VICTORY_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
-    stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource, u32)>>,
+    /// I5.2: sample one out of sixteen host lists with asynchronous GPU
+    /// command timestamps, without enabling the serial GPU timing mode.
+    #[cfg(feature = "diagnostics")]
+    hotspot: Option<u64>,
+    /// Beyond the I5.2 timestamp limit, the last interval contains other
+    /// commands too and must not be blamed on the last named shader.
+    #[cfg(feature = "diagnostics")]
+    hotspot_overflow: std::sync::atomic::AtomicBool,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3922,6 +3930,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+#[cfg(feature = "diagnostics")]
+mod hotspots;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -4331,6 +4341,10 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                hotspot: hotspots::sample(),
+                #[cfg(feature = "diagnostics")]
+                hotspot_overflow: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -6468,21 +6482,23 @@ impl Host {
 }
 
 impl HostList {
-    /// The timestamp heap and its read-back buffer (diagnostics, timing on).
+    /// Timestamp heap, read-back buffer and number of slots. I5.2 samples
+    /// only selected host lists and uses a smaller heap than serial timing.
     #[cfg(feature = "diagnostics")]
-    fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
-        if !timing() {
+    fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource, u32)> {
+        if !timing() && self.hotspot.is_none() {
             return None;
         }
         self.stamps
             .get_or_init(|| {
                 let device = &host()?.device;
+                let slots = if timing() { STAMPS } else { hotspots::STAMPS };
                 let mut heap: Option<ID3D12QueryHeap> = None;
                 let mut back: Option<ID3D12Resource> = None;
                 let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: u64::from(STAMPS) * 8,
+                    Width: u64::from(slots) * 8,
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
@@ -6494,7 +6510,7 @@ impl HostList {
                 unsafe {
                     device
                         .CreateQueryHeap(
-                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
+                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: slots, NodeMask: 0 },
                             &mut heap,
                         )
                         .ok()?;
@@ -6509,7 +6525,7 @@ impl HostList {
                         )
                         .ok()?;
                 }
-                Some((heap?, back?))
+                Some((heap?, back?, slots))
             })
             .as_ref()
     }
@@ -6519,9 +6535,10 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
-        let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
+        let Some((_, back, slots)) = self.stamps() else {
             return Vec::new();
         };
+        let count = notes.len().min(*slots as usize - 1);
         let mut data = std::ptr::null_mut();
         let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
@@ -6534,9 +6551,19 @@ impl HostList {
             s
         };
         let mut times: Vec<(f64, String)> = (0..count)
-            .map(|i| {
-                let ticks = stamps[i + 1].saturating_sub(stamps[i]);
-                (ticks as f64 * 1e3 / frequency.max(1) as f64, notes[i].0.chars().take(300).collect())
+            .filter_map(|i| {
+                // Failed or not-yet-ready queries must not fabricate a hot
+                // command. The list's reset guarantees GPU completion.
+                if stamps[i] == 0 || stamps[i + 1] < stamps[i] {
+                    return None;
+                }
+                let ticks = stamps[i + 1] - stamps[i];
+                let command = if self.hotspot_overflow.load(Ordering::Relaxed) && i + 1 == count {
+                    "multiple commands after the I5.2 timestamp limit (NOT one shader)".into()
+                } else {
+                    notes[i].0.chars().take(300).collect()
+                };
+                Some((ticks as f64 * 1e3 / frequency.max(1) as f64, command))
             })
             .collect();
         times.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -6556,8 +6583,8 @@ impl HostList {
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+        if let Some((heap, back, slots)) = self.stamps() {
+            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(*slots - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -6601,6 +6628,20 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        // In contrast with VICTORY_GPU_TIMING, this path never makes the
+        // submitter wait. Only a completed list is reset, so its query
+        // readback is ready without an additional fence wait.
+        #[cfg(feature = "diagnostics")]
+        if let Some(id) = self.hotspot
+            && !self.notes.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
+            // SAFETY: the ordinary direct command queue supports timestamps.
+            if let Some(frequency) = host().and_then(|h| unsafe { h.queue.GetTimestampFrequency().ok() })
+                && frequency > 0
+            {
+                hotspots::recorded(id, self.slowest(frequency, usize::MAX));
+            }
+        }
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
@@ -6611,6 +6652,8 @@ impl HostList {
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.hotspot_overflow.store(false, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -7075,25 +7118,32 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        if !dred_on() && self.hotspot.is_none() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
         {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-            if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+            if !dred_on() && self.hotspot.is_some() && at >= hotspots::STAMPS - 1 {
+                self.hotspot_overflow.store(true, Ordering::Relaxed);
+                crate::capture::op(std::ptr::from_ref(self) as usize, what);
+                return;
+            }
+            if let Some((heap, _, slots)) = self.stamps() && at < *slots - 1 {
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred_on() {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -9378,6 +9428,8 @@ impl Meter {
             rec::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
+            #[cfg(feature = "diagnostics")]
+            hotspots::line();
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);

@@ -25,6 +25,8 @@
 # CP-02I I5.0: five-second title-present FPS logging in all A/B modes.
 # CP-02I I5.1 -GpuSpans: opt-in hardware GPU submission timestamps for
 # Safe DRED faults-only diagnostics. Extra D3D12 commands affect throughput.
+# CP-02I I5.2 -GpuHotspots: sample GPU commands in 1/16 host lists, with
+# delayed readback after completion. Does not serialize submissions.
 # CP-02I I4.9 -DredFaults: compare DRED page-fault-only vs historical
 # auto-breadcrumbs light mode, without changing any RAM watchdog setting.
 # CP-02I I4.6: user-requested universal 500-MiB free-RAM watchdog for every
@@ -38,6 +40,7 @@ param(
     [switch]$SelfTest,
     [switch]$Performance,
     [switch]$GpuSpans,
+    [switch]$GpuHotspots,
     [switch]$WindowGrid1M,
     [switch]$MemoryDiagnostics,
     [switch]$MemoryPolicy,
@@ -70,6 +73,7 @@ function New-Cp02eLaunchOptions {
         [bool]$TraceGuard = $false,
         [bool]$DredFaults = $false,
         [bool]$CardSpans = $false,
+        [bool]$CardHotspots = $false,
         [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
@@ -100,6 +104,7 @@ function New-Cp02eLaunchOptions {
     }
     if ($DredFaults) { $options.More.VICTORY_D3D12_DRED = 'faults' }
     if ($CardSpans) { $options.More.VICTORY_CARD_SPANS = '1' }
+    if ($CardHotspots) { $options.More.VICTORY_CARD_HOTSPOTS = '1' }
     if (-not $FastMode) { $options.Safe = $true }
     if ($BudgetMB -gt 0) {
         # Keep this in -More: the lower-level launcher resets inherited
@@ -168,10 +173,11 @@ if ($SelfTest) {
     $faultsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -TargetExe 'X:\fixture.exe' -Seconds 180 -DiagnosticsDir 'X:\logs'
     $gpuBaseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $gpuSpansOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardSpans $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
+    $gpuHotspotsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
-            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions)) {
+            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions)) {
         if ([math]::Abs($options.MinFreeGB - $expectedMinFreeGB) -gt 0.0000001 -or
             $options.GuardPollSeconds -ne 1) {
             throw 'CP-02I I4.6 all bounded first-boot test profiles must use exactly 500 MiB and 1-second polling.'
@@ -201,6 +207,21 @@ if ($SelfTest) {
     foreach ($key in $gpuBaseOptions.More.Keys) {
         if ($gpuSpansOptions.More[$key] -ne $gpuBaseOptions.More[$key]) {
             throw "I5.1 GPU timestamps unexpectedly changed $key"
+        }
+    }
+    if (-not $gpuHotspotsOptions.ContainsKey('Safe') -or
+        $gpuHotspotsOptions.More.VICTORY_CARD_HOTSPOTS -ne '1' -or
+        $gpuBaseOptions.More.ContainsKey('VICTORY_CARD_HOTSPOTS') -or
+        $gpuHotspotsOptions.More.ContainsKey('VICTORY_CARD_SPANS') -or
+        $gpuHotspotsOptions.More.Count -ne ($gpuBaseOptions.More.Count + 1) -or
+        $gpuHotspotsOptions.MaxSeconds -ne $gpuBaseOptions.MaxSeconds -or
+        $gpuHotspotsOptions.MinFreeGB -ne $gpuBaseOptions.MinFreeGB -or
+        $gpuHotspotsOptions.GuardPollSeconds -ne $gpuBaseOptions.GuardPollSeconds) {
+        throw 'I5.2 GPU hotspots must be an opt-in single-variable diagnostic with the same safety profile.'
+    }
+    foreach ($key in $gpuBaseOptions.More.Keys) {
+        if ($gpuHotspotsOptions.More[$key] -ne $gpuBaseOptions.More[$key]) {
+            throw "I5.2 GPU hotspots unexpectedly changed $key"
         }
     }
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
@@ -362,6 +383,8 @@ $metadata = @(
     "I4.5 opt-in WPR trace safety guard: $([bool]$WprTraceGuard)",
     "I4.9 DRED mode: $(if ($DredFaults) { 'faults (auto-breadcrumbs forced OFF)' } else { 'light (auto-breadcrumbs ON)' })",
     'I5.0 title-present FPS heartbeat: enabled (5-second samples)',
+    "I5.1 GPU submission timestamps: $([bool]$GpuSpans)",
+    "I5.2 sampled GPU command hotspots: $([bool]$GpuHotspots)",
     'I4.6 free-RAM watchdog limit (MiB): 500 (all bounded test modes)',
     'I4.6 free-RAM watchdog poll interval (seconds): 1',
     "GPU cache: $env:VICTORY_CACHE_DIR",
@@ -406,6 +429,9 @@ if ($WindowGrid1M -and -not $Performance) {
 }
 if ($Run -and $GpuSpans -and ($Performance -or $WprTraceGuard -or -not $DredFaults)) {
     throw '-GpuSpans is a standalone Safe + DRED faults-only GPU profile; no Performance or WPR.'
+}
+if ($Run -and $GpuHotspots -and ($Performance -or $WprTraceGuard -or -not $DredFaults -or $GpuSpans)) {
+    throw '-GpuHotspots requires Safe + DRED faults-only, without WPR, Performance or -GpuSpans.'
 }
 if ($Run -and $PressureMap -and (-not $OwnerCensus -or $WindowBudgetMB -ne 2048 -or
     $Performance -or $WindowGrid1M -or $CoveringWindows -or $MemoryPolicy)) {
@@ -475,6 +501,9 @@ if ($DredFaults) {
 if ($GpuSpans) {
     Write-Warning 'CP-02I I5.1 GPU timestamp lists add D3D12 work and delay measurements by up to 512 submissions; NOT a comparable FPS benchmark.'
 }
+if ($GpuHotspots) {
+    Write-Warning 'CP-02I I5.2 samples timestamps and shader descriptions in 1/16 host lists, reads them only after GPU completion; NOT a comparable FPS benchmark.'
+}
 if ($WprTraceGuard) {
     Write-Warning 'CP-02I I4.5 WPR: the game watchdog is 500 MiB/1 s, but the separate elevated WPR recorder still stops tracing at under 6 GiB free RAM. This is not an FPS benchmark.'
 }
@@ -490,13 +519,14 @@ if ($HeapBoundary) { $mode += ' + I4.4 default heap boundary' }
 if ($WprTraceGuard) { $mode += ' + I4.5 WPR capture' }
 if ($DredFaults) { $mode += ' + I4.9 DRED faults-only' } else { $mode += ' + DRED light' }
 if ($GpuSpans) { $mode += ' + I5.1 GPU submission timestamps' }
+if ($GpuHotspots) { $mode += ' + I5.2 GPU command hotspots' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
 $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
