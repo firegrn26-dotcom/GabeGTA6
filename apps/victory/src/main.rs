@@ -36,6 +36,8 @@ mod agility_tests {
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod pix_capture;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -234,6 +236,11 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
+    // I6.7: when explicitly requested, load the matching installed PIX GPU
+    // capturer before ANY Direct3D 12 API or device initialization. In normal
+    // runs this performs no library loading and changes no renderer behavior.
+    #[cfg(windows)]
+    pix_capture::preload_if_requested()?;
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

@@ -17,6 +17,8 @@ param(
     [switch]$GpuEmptyControls,
     [switch]$GpuNullCompute,
     [switch]$MeshArgsSharedRead,
+    [switch]$PixCapture,
+    [string]$PixDllPath = '',
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
@@ -33,7 +35,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $PixCapture -or $PixDllPath -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -59,6 +61,12 @@ if ($GpuNullCompute -and (-not $TargetComputeHash -or -not $GpuEmptyControls)) {
 }
 if ($D3D12BackgroundOff -and ($Wpr -or $Performance -or -not $DredFaults -or -not $GpuHotspots -or $GpuSpans)) {
     throw 'I6.4 -D3D12BackgroundOff requires Safe + -DredFaults -GpuHotspots without WPR or -GpuSpans.'
+}
+if ($PixDllPath -and -not $PixCapture) {
+    throw 'I6.7 -PixDllPath is only used with -PixCapture.'
+}
+if ($PixCapture -and ($Wpr -or $Performance -or -not $DredFaults -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuEmptyControls -or $GpuNullCompute -or $D3D12BackgroundOff -or $TargetComputeHash -or $MeshArgsSharedRead -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or -not $MeshBatchArgs -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120)) {
+    throw 'I6.7 -PixCapture requires 120 s Safe + -DredFaults -MeshBatchArgs -MeshOutputMB 512, without other GPU instrumentation, WPR or performance experiments.'
 }
 
 if ($MeshBatchArgs -and $MeshCountGate) {
@@ -148,6 +156,7 @@ try {
     Write-Host "I6.4 adjacent empty GPU timestamp controls: $(if ($GpuEmptyControls) { 'ON around sampled target Dispatch (not an FPS benchmark)' } else { 'off' })"
     Write-Host "I6.5 resource-free compute Dispatch controls: $(if ($GpuNullCompute) { 'ON (actual PSO/Dispatch; experimental, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I6.6 combined indirect mesh-argument read state: $(if ($MeshArgsSharedRead) { 'ON (experimental FPS A/B)' } else { 'off (reference)' })"
+    Write-Host "I6.7 PIX GPU capture attach: $(if ($PixCapture) { 'ON (external installed PIX DLL; not an FPS benchmark)' } else { 'off (reference)' })"
     Write-Host "I5.6 GPU zero-group count gate: $(if ($MeshCountGate) { 'ON (experimental performance A/B)' } else { 'off (reference)' })"
     Write-Host "I5.8 batched mesh arguments: $(if ($MeshBatchArgs) { 'ON (up to 64 slices per argument dispatch)' } else { 'off (I5.7 reference)' })"
     Write-Host "I6.0 batched zero-work command counts: $(if ($MeshBatchCountGate) { 'ON (experimental; both indirect commands read GPU count)' } else { 'off (I5.8 reference)' })"
@@ -177,6 +186,8 @@ try {
     if ($GpuEmptyControls) { $launch.GpuEmptyControls = $true }
     if ($GpuNullCompute) { $launch.GpuNullCompute = $true }
     if ($MeshArgsSharedRead) { $launch.MeshArgsSharedRead = $true }
+    if ($PixCapture) { $launch.PixCapture = $true }
+    if ($PixDllPath) { $launch.PixDllPath = $PixDllPath }
     if ($MeshCountGate) { $launch.MeshCountGate = $true }
     if ($MeshBatchArgs) { $launch.MeshBatchArgs = $true }
     if ($MeshBatchCountGate) { $launch.MeshBatchCountGate = $true }
