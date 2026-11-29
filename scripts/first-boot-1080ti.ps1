@@ -47,6 +47,7 @@ param(
     [switch]$GpuHotspots,
     [switch]$GpuMeshPhases,
     [ValidateSet(4,16)][int]$GpuSampleEvery = 16,
+    [string]$TargetComputeHash = '',
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
@@ -88,6 +89,7 @@ function New-Cp02eLaunchOptions {
         [bool]$CardHotspots = $false,
         [bool]$MeshPhases = $false,
         [int]$GpuSampleEvery = 16,
+        [string]$TargetComputeHash = '',
         [bool]$CountGate = $false,
         [bool]$BatchArgs = $false,
         [bool]$BatchCountGate = $false,
@@ -127,6 +129,16 @@ function New-Cp02eLaunchOptions {
     if ($CardHotspots) { $options.More.VICTORY_CARD_HOTSPOTS = '1' }
     if ($MeshPhases) { $options.More.VICTORY_MESH_PHASES = '1' }
     if ($CardHotspots -and $GpuSampleEvery -ne 16) { $options.More.VICTORY_CARD_HOTSPOTS_EVERY = [string]$GpuSampleEvery }
+    if ($TargetComputeHash) {
+        $options.More.VICTORY_TARGET_DISPATCH_HASH = $TargetComputeHash
+        $options.More.VICTORY_SHADER_SAVE_ONLY = $TargetComputeHash
+        # Private binary assets are deliberately NOT in the /game folder
+        # that I4.7 packs into its shareable logs archive.
+        $options.More.VICTORY_SHADER_SAVE = [System.IO.Path]::Combine(
+            [System.IO.Path]::GetDirectoryName($DiagnosticsDir),
+            'private-shaders-DO-NOT-UPLOAD'
+        )
+    }
     if ($CountGate) { $options.More.VICTORY_MESH_COUNT_GATE = '1' }
     if ($BatchArgs) { $options.More.VICTORY_MESH_BATCH_ARGS = '1' }
     if ($BatchCountGate) { $options.More.VICTORY_MESH_BATCH_COUNT_GATE = '1' }
@@ -214,11 +226,12 @@ if ($SelfTest) {
     $workOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -WorkCensus $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $commandsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -MeshCommands $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $denseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -GpuSampleEvery 4 -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $targetOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -GpuSampleEvery 4 -BatchArgs $true -MeshOutputMB 512 -TargetComputeHash 'a33242afca01d943' -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $longOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 240 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
-            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $batchGateOptions, $workOptions, $commandsOptions, $denseOptions, $longOptions)) {
+            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $batchGateOptions, $workOptions, $commandsOptions, $denseOptions, $targetOptions, $longOptions)) {
         if ([math]::Abs($options.MinFreeGB - $expectedMinFreeGB) -gt 0.0000001 -or
             $options.GuardPollSeconds -ne 1) {
             throw 'CP-02I I4.6 all bounded first-boot test profiles must use exactly 500 MiB and 1-second polling.'
@@ -352,6 +365,16 @@ if ($SelfTest) {
         $denseOptions.More.ContainsKey('VICTORY_MESH_BATCH_COUNT_GATE') -or
         $longOptions.MaxSeconds -ne 240) {
         throw 'I6.1 command census, 1/4 GPU sampling, and longer A/B must preserve 512 MiB batched baseline without count gating.'
+    }
+    if ($targetOptions.More.VICTORY_TARGET_DISPATCH_HASH -ne 'a33242afca01d943' -or
+        $targetOptions.More.VICTORY_SHADER_SAVE_ONLY -ne 'a33242afca01d943' -or
+        $targetOptions.More.VICTORY_SHADER_SAVE -ne 'X:\private-shaders-DO-NOT-UPLOAD' -or
+        $targetOptions.More.Count -ne ($denseOptions.More.Count + 3) -or
+        $denseOptions.More.ContainsKey('VICTORY_SHADER_SAVE') -or
+        $targetOptions.MinFreeGB -ne $expectedMinFreeGB -or
+        $targetOptions.GuardPollSeconds -ne 1 -or
+        $targetOptions.MaxSeconds -ne 120) {
+        throw 'I6.2 target compute must capture only one shader outside shareable logs, retaining I6.1 sampling and 500 MiB guard.'
     }
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
@@ -517,6 +540,7 @@ $metadata = @(
     "I5.3 sampled pipeline GPU-time totals: $([bool]$GpuHotspots)",
     "I5.4 sampled indirect mesh phases: $([bool]$GpuMeshPhases)",
     "I6.1 GPU hotspot sampling: 1/$GpuSampleEvery host lists",
+    "I6.2 target compute hash and private local capture: $(if ($TargetComputeHash) { $TargetComputeHash } else { 'off' })",
     "I5.6 GPU zero-work count gate: $([bool]$MeshCountGate)",
     "I5.7 mesh-output buffer (MiB): $MeshOutputMB",
     "I5.8 batched GPU mesh arguments: $([bool]$MeshBatchArgs)",
@@ -576,6 +600,12 @@ if ($Run -and $GpuMeshPhases -and -not $GpuHotspots) {
 }
 if ($Run -and $GpuSampleEvery -ne 16 -and -not $GpuHotspots) {
     throw '-GpuSampleEvery 4 requires -GpuHotspots.'
+}
+if ($TargetComputeHash -and $TargetComputeHash -cnotmatch '^[0-9a-fA-F]{16}$') {
+    throw 'I6.2 target compute hash must contain exactly 16 hex digits.'
+}
+if ($Run -and $TargetComputeHash -and (-not $GpuHotspots -or -not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans)) {
+    throw 'I6.2 target compute requires Safe, DRED faults-only and GPU hotspots, without WPR or GPU spans.'
 }
 if ($Run -and $MeshCommands -and (-not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans -or $MeshWorkCensus)) {
     throw 'I6.1 -MeshCommands requires Safe + DRED faults-only without WPR, GPU spans or manual work markers.'
@@ -655,6 +685,9 @@ if ($GpuSpans) {
 if ($GpuHotspots) {
     Write-Warning "CP-02I I5.2/I5.3 samples timestamps and grouped shader costs in 1/$GpuSampleEvery host lists, reads after GPU completion; NOT a comparable FPS benchmark."
 }
+if ($TargetComputeHash) {
+    Write-Warning 'I6.2 saves selected proprietary shader binaries ONLY to the local private-shaders-DO-NOT-UPLOAD folder, outside shareable logs. Do not upload that folder.'
+}
 if ($GpuMeshPhases) {
     Write-Warning 'CP-02I I5.4 additionally timestamps bounded mesh-emulator stages; not a performance optimization or a comparable FPS benchmark.'
 }
@@ -709,7 +742,7 @@ $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch

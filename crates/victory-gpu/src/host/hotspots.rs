@@ -48,6 +48,25 @@ pub(super) fn every() -> u64 {
     })
 }
 
+/// I6.2: only the requested runtime compute hash is bracketed by two GPU
+/// timestamps. An invalid value disables the probe; it never enables all
+/// shaders. The ordinary I5.3 sample rate remains unchanged.
+pub(super) fn target_dispatch_matches(hash: &str) -> bool {
+    static TARGET: OnceLock<Option<String>> = OnceLock::new();
+    TARGET
+        .get_or_init(|| {
+            std::env::var("VICTORY_TARGET_DISPATCH_HASH")
+                .ok()
+                .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .as_deref()
+        .is_some_and(|target| target.eq_ignore_ascii_case(hash))
+}
+
+pub(super) fn target_dispatch_on() -> bool {
+    std::env::var_os("VICTORY_TARGET_DISPATCH_HASH").is_some()
+}
+
 /// Reserve the *entire* indirect mesh call before splitting it. Do not
 /// partially instrument a multi-slice call and charge its unmarked tail to
 /// a draw or setup stage. Rejected calls keep their original whole interval.
@@ -80,6 +99,8 @@ struct Window {
     unranked_intervals: u64,
     unranked_ms: f64,
     mesh_phases: [Total; 3],
+    target_dispatch: Total,
+    after_target: Total,
 }
 
 #[derive(Clone)]
@@ -105,6 +126,8 @@ static WINDOW: Mutex<Window> = Mutex::new(Window {
     unranked_intervals: 0,
     unranked_ms: 0.0,
     mesh_phases: [const { Total { calls: 0, ms: 0.0, max_ms: 0.0 } }; 3],
+    target_dispatch: Total { calls: 0, ms: 0.0, max_ms: 0.0 },
+    after_target: Total { calls: 0, ms: 0.0, max_ms: 0.0 },
 });
 
 const MESH_PHASE_NAMES: [&str; 3] = ["arguments", "compute", "draw"];
@@ -115,7 +138,7 @@ const MESH_PHASE_PREFIXES: [&str; 3] = [
 ];
 
 fn mesh_phase(note: &str) -> Option<usize> {
-    if note.starts_with("phase mesh args ") {
+    if note.starts_with("phase mesh args ") || note.starts_with("phase batched mesh args ") {
         Some(0)
     } else if note.starts_with("phase mesh compute ") {
         Some(1)
@@ -138,7 +161,7 @@ fn compact(note: &str) -> String {
 /// shader contribute to one aggregate and remain separate from a mesh pass.
 fn pipeline_key(note: &str) -> String {
     let short = compact(note);
-    let kind = if note.starts_with("phase mesh args ") {
+    let kind = if note.starts_with("phase mesh args ") || note.starts_with("phase batched mesh args ") {
         "phase mesh arguments"
     } else if note.starts_with("phase mesh compute ") {
         "phase mesh compute"
@@ -146,6 +169,12 @@ fn pipeline_key(note: &str) -> String {
         "phase mesh draw"
     } else if note.starts_with("indirect mesh ") {
         "indirect mesh as compute"
+    } else if note.starts_with("indirect batched mesh ") {
+        "indirect batched mesh as compute"
+    } else if note.starts_with("I62 target compute dispatch ") {
+        "I62 target compute dispatch"
+    } else if note.starts_with("I62 after target compute dispatch ") {
+        "I62 after target compute dispatch"
     } else if note.starts_with("mesh ") {
         "mesh as compute"
     } else if note.starts_with("dispatch ") {
@@ -193,6 +222,18 @@ impl Window {
         self.ticks_ms += ms;
         if let Some(phase) = mesh_phase(description) {
             let total = &mut self.mesh_phases[phase];
+            total.calls += 1;
+            total.ms += ms;
+            total.max_ms = total.max_ms.max(ms);
+        }
+        let target = if description.starts_with("I62 target compute dispatch ") {
+            Some(&mut self.target_dispatch)
+        } else if description.starts_with("I62 after target compute dispatch ") {
+            Some(&mut self.after_target)
+        } else {
+            None
+        };
+        if let Some(total) = target {
             total.calls += 1;
             total.ms += ms;
             total.max_ms = total.max_ms.max(ms);
@@ -268,6 +309,17 @@ pub(super) fn line() {
             sampled_share_pct = format_args!("{:.1}", 100.0 * total.ms / window.ticks_ms.max(f64::MIN_POSITIVE)),
             pipeline = %pipeline,
             "I5.3 aggregate GPU pipeline"
+        );
+    }
+    if target_dispatch_on() {
+        tracing::info!(
+            exact_dispatch_calls = window.target_dispatch.calls,
+            exact_dispatch_gpu_ms = format_args!("{:.3}", window.target_dispatch.ms),
+            exact_dispatch_max_gpu_ms = format_args!("{:.3}", window.target_dispatch.max_ms),
+            after_dispatch_calls = window.after_target.calls,
+            after_dispatch_gpu_ms = format_args!("{:.3}", window.after_target.ms),
+            after_dispatch_max_gpu_ms = format_args!("{:.3}", window.after_target.max_ms),
+            "I6.2 target compute GPU intervals (exact Dispatch bracket vs following unmarked commands; sampled lists only)"
         );
     }
     if mesh_phases_on() {
@@ -360,6 +412,32 @@ mod tests {
         assert_eq!(w.mesh_phases[1].ms, 2.0);
         assert_eq!(w.mesh_phases[2].ms, 3.0);
         assert!(!w.by_pipeline.keys().any(|key| key.contains("root address")));
+    }
+
+    #[test]
+    fn batched_mesh_arguments_are_not_lost_and_share_the_arguments_bucket() {
+        let mut w = Window::default();
+        let shader = "[mesh 792314eae4f7da77, pixel 7bdefdfde461f6e3]";
+        w.add(0, 0.75, &format!("phase batched mesh args 8 as compute {shader}"));
+        w.add(0, 0.25, &format!("phase mesh args 8 as compute {shader}"));
+        assert_eq!(w.mesh_phases[0].calls, 2);
+        assert_eq!(w.mesh_phases[0].ms, 1.0);
+        assert_eq!(w.by_pipeline[&format!("phase mesh arguments {shader}")].calls, 2);
+        assert_eq!(w.by_pipeline[&format!("phase mesh arguments {shader}")].ms, 1.0);
+    }
+
+    #[test]
+    fn target_dispatch_is_distinct_from_the_following_gpu_gap() {
+        let mut w = Window::default();
+        let shader = "[compute a33242afca01d943]";
+        w.add(1, 0.125, &format!("I62 target compute dispatch 1x1x1 {shader}"));
+        w.add(1, 2.675, &format!("I62 after target compute dispatch {shader}"));
+        assert_eq!(w.target_dispatch.calls, 1);
+        assert_eq!(w.target_dispatch.ms, 0.125);
+        assert_eq!(w.after_target.calls, 1);
+        assert_eq!(w.after_target.ms, 2.675);
+        assert_eq!(w.ticks_ms, 2.8);
+        assert_eq!(w.by_pipeline.len(), 2);
     }
 
     #[test]

@@ -2953,7 +2953,13 @@ impl State {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        let target_hash = p.stages.first().map(|stage| stage.shader.hash.as_str());
+        #[cfg(feature = "diagnostics")]
+        let target_sampled = target_hash.is_some_and(|hash| list.profile_target_dispatch(hash));
+        #[cfg(feature = "diagnostics")]
+        if !target_sampled {
+            list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
@@ -2976,8 +2982,20 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        // I6.2 puts the start/end GPU timestamps immediately around the
+        // selected Dispatch, after binds and root constants. The next note
+        // then measures *following* unmarked commands separately instead
+        // of charging them to the selected compute shader.
+        #[cfg(feature = "diagnostics")]
+        if target_sampled {
+            list.note_op(|| format!("I62 target compute dispatch {x}x{y}x{z} [compute {}]", target_hash.unwrap_or("")));
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        if target_sampled {
+            list.note_op(|| format!("I62 after target compute dispatch [compute {}]", target_hash.unwrap_or("")));
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)

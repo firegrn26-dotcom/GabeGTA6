@@ -157,16 +157,44 @@ impl Shader {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
                     translate(&self.container)
                 };
-                // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.dxil`), by the hash crash reports name it with
+                // `VICTORY_SHADER_SAVE=<dir>`: save each translated shader's original
+                // container and host DXIL. I6.2 additionally accepts an exact
+                // `VICTORY_SHADER_SAVE_ONLY=<16-hex-hash>` filter; an invalid or
+                // non-matching filter saves nothing, never the entire title.
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    let selected = std::env::var_os("VICTORY_SHADER_SAVE_ONLY");
+                    let matches = selected.as_ref().is_none_or(|filter| {
+                        filter.to_str().is_some_and(|hash| {
+                            hash.len() == 16
+                                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                                && hash.eq_ignore_ascii_case(&self.hash)
+                        })
+                    });
+                    if matches {
+                        let dir = std::path::PathBuf::from(dir);
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        let saved = std::fs::create_dir_all(&dir).and_then(|()| {
+                            std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container)?;
+                            if let Ok(t) = &done {
+                                std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil)?;
+                            }
+                            Ok(())
+                        });
+                        if selected.is_some() {
+                            match saved {
+                                Ok(()) => tracing::info!(hash = %self.hash, stage = self.stage, "I6.2 selected shader saved locally; do not upload the binaries"),
+                                Err(error) => tracing::warn!(hash = %self.hash, %error, "I6.2 selected shader could not be saved"),
+                            }
+                        }
                     }
+                }
+                if std::env::var_os("VICTORY_SHADER_SAVE_ONLY")
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|hash| hash.eq_ignore_ascii_case(&self.hash))
+                    && let Ok(t) = &done
+                {
+                    tracing::info!(hash = %self.hash, threads = ?t.threads, resources = t.used.len(), stores = t.stores, stores_by_address = t.stores_by_address, "I6.2 selected compute metadata (no shader bytes)");
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

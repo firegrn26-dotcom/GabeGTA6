@@ -6524,6 +6524,16 @@ impl HostList {
         hotspots::mesh_phases_on()
     }
 
+    /// I6.2: only a sampled list with room for both timestamps brackets
+    /// the selected direct compute Dispatch. Otherwise keep the original
+    /// I5.2 note, avoiding half-instrumented intervals at the slot limit.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn profile_target_dispatch(&self, hash: &str) -> bool {
+        self.hotspot.is_some()
+            && hotspots::target_dispatch_matches(hash)
+            && self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() < hotspots::STAMPS as usize - 2
+    }
+
     /// Reserve an entire multi-slice mesh call or leave it unchanged. Each
     /// reserved slice adds a compute and draw stage timestamp, plus an
     /// argument-stage boundary before each subsequent slice.

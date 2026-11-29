@@ -12,6 +12,7 @@ param(
     [switch]$GpuHotspots,
     [switch]$GpuMeshPhases,
     [ValidateSet(4,16)][int]$GpuSampleEvery = 16,
+    [string]$TargetComputeHash = '',
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
@@ -28,7 +29,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -38,6 +39,13 @@ if ($SelfTest) {
     }
     Write-Host 'CP-02I I4.7 PS5.1 self-test PASS (no game, WPR, UAC or IFEO changes)'
     return
+}
+
+if ($TargetComputeHash -and $TargetComputeHash -cnotmatch '^[0-9a-fA-F]{16}$') {
+    throw 'I6.2 -TargetComputeHash must contain exactly 16 hexadecimal characters.'
+}
+if ($TargetComputeHash -and (-not $GpuHotspots -or -not $DredFaults -or $Wpr -or $Performance -or $GpuSpans)) {
+    throw 'I6.2 -TargetComputeHash requires -GpuHotspots -DredFaults in Safe mode without WPR or -GpuSpans.'
 }
 
 if ($MeshBatchArgs -and $MeshCountGate) {
@@ -119,6 +127,7 @@ try {
     Write-Host "I5.1 GPU timestamps: $(if ($GpuSpans) { 'ON (diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.2/I5.3 GPU command/pipeline hotspots: $(if ($GpuHotspots) { "ON (1/$GpuSampleEvery host lists; diagnostic, not an FPS benchmark)" } else { 'off' })"
     Write-Host "I5.4 indirect mesh phase breakdown: $(if ($GpuMeshPhases) { 'ON (bounded; extra GPU timestamps)' } else { 'off' })"
+    Write-Host "I6.2 isolated compute Dispatch + local shader capture: $(if ($TargetComputeHash) { $TargetComputeHash + ' (local binary outside shareable ZIP)' } else { 'off' })"
     Write-Host "I5.6 GPU zero-group count gate: $(if ($MeshCountGate) { 'ON (experimental performance A/B)' } else { 'off (reference)' })"
     Write-Host "I5.8 batched mesh arguments: $(if ($MeshBatchArgs) { 'ON (up to 64 slices per argument dispatch)' } else { 'off (I5.7 reference)' })"
     Write-Host "I6.0 batched zero-work command counts: $(if ($MeshBatchCountGate) { 'ON (experimental; both indirect commands read GPU count)' } else { 'off (I5.8 reference)' })"
@@ -143,6 +152,7 @@ try {
     if ($GpuHotspots) { $launch.GpuHotspots = $true }
     if ($GpuMeshPhases) { $launch.GpuMeshPhases = $true }
     if ($GpuSampleEvery -ne 16) { $launch.GpuSampleEvery = $GpuSampleEvery }
+    if ($TargetComputeHash) { $launch.TargetComputeHash = $TargetComputeHash.ToLowerInvariant() }
     if ($MeshCountGate) { $launch.MeshCountGate = $true }
     if ($MeshBatchArgs) { $launch.MeshBatchArgs = $true }
     if ($MeshBatchCountGate) { $launch.MeshBatchCountGate = $true }
