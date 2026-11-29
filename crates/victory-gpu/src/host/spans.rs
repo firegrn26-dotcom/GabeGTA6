@@ -45,6 +45,16 @@ struct Sums {
 }
 
 impl Sums {
+    /// Fraction of observed queue time covered by our stamped submissions.
+    /// This is not Windows GPU utilization or useful shader occupancy.
+    fn busy_percent(&self) -> Option<f64> {
+        let observed = self.busy.saturating_add(self.between);
+        if self.count < 2 || observed == 0 {
+            return None;
+        }
+        Some(100.0 * self.busy as f64 / observed as f64)
+    }
+
     /// A submission that ran from `start` to `end` (card ticks), after those
     /// before it. The start's stamp may be of before the last one's end: the
     /// part before that end is the last one's.
@@ -201,12 +211,14 @@ pub(super) fn line(frames: f64) {
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
+    let busy_percent = s.busy_percent().map_or_else(|| "n/a".to_owned(), |percent| format!("{percent:.1}%"));
     tracing::info!(
-        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms",
+        "the card's own stamps per frame: {:.1} submissions, working {:.1} ms, idle between them {:.1} ms, the longest {:.1} ms; stamped queue busy {} (delayed by 512 submissions, not GPU shader occupancy)",
         s.count as f64 / frames,
         ms(s.busy),
         ms(s.between),
-        s.longest as f64 / spans.ticks_per_ms
+        s.longest as f64 / spans.ticks_per_ms,
+        busy_percent
     );
 }
 
@@ -228,5 +240,20 @@ mod tests {
         // Whole inside the last one.
         s.add(265, 268);
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
+    }
+
+    #[test]
+    fn gpu_busy_ratio_uses_only_completed_stamped_intervals() {
+        let mut s = Sums::default();
+        assert_eq!(s.busy_percent(), None);
+        s.add(100, 150);
+        assert_eq!(s.busy_percent(), None); // One marker pair has no sampled gap.
+        s.add(200, 250);
+        let ratio = s.busy_percent().unwrap();
+        assert!((ratio - 66.666_666_666_7).abs() < 1e-7);
+        s.add(300, 290); // Invalid stamps do not affect the ratio.
+        assert_eq!(s.busy_percent(), Some(ratio));
+        let empty = Sums { last: s.last, ..Sums::default() };
+        assert_eq!(empty.busy_percent(), None); // No completed samples yet.
     }
 }
