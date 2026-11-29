@@ -48,6 +48,8 @@ param(
     [switch]$GpuMeshPhases,
     [ValidateSet(4,16)][int]$GpuSampleEvery = 16,
     [string]$TargetComputeHash = '',
+    [switch]$D3D12BackgroundOff,
+    [switch]$GpuEmptyControls,
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
@@ -90,6 +92,8 @@ function New-Cp02eLaunchOptions {
         [bool]$MeshPhases = $false,
         [int]$GpuSampleEvery = 16,
         [string]$TargetComputeHash = '',
+        [bool]$D3D12BackgroundOff = $false,
+        [bool]$GpuEmptyControls = $false,
         [bool]$CountGate = $false,
         [bool]$BatchArgs = $false,
         [bool]$BatchCountGate = $false,
@@ -139,6 +143,10 @@ function New-Cp02eLaunchOptions {
             'private-shaders-DO-NOT-UPLOAD'
         )
     }
+    # The lower-level play-1060.ps1 clears inherited VICTORY_* variables.
+    # Put the background request in -More so victory.exe really receives it.
+    if ($D3D12BackgroundOff) { $options.More.VICTORY_D3D12_BACKGROUND = '0' }
+    if ($GpuEmptyControls) { $options.More.VICTORY_GPU_EMPTY_CONTROLS = '1' }
     if ($CountGate) { $options.More.VICTORY_MESH_COUNT_GATE = '1' }
     if ($BatchArgs) { $options.More.VICTORY_MESH_BATCH_ARGS = '1' }
     if ($BatchCountGate) { $options.More.VICTORY_MESH_BATCH_COUNT_GATE = '1' }
@@ -227,11 +235,12 @@ if ($SelfTest) {
     $commandsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -MeshCommands $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $denseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -GpuSampleEvery 4 -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $targetOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -GpuSampleEvery 4 -BatchArgs $true -MeshOutputMB 512 -TargetComputeHash 'a33242afca01d943' -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $controlOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -GpuSampleEvery 4 -BatchArgs $true -MeshOutputMB 512 -TargetComputeHash 'a33242afca01d943' -D3D12BackgroundOff $true -GpuEmptyControls $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $longOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 240 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
-            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $batchGateOptions, $workOptions, $commandsOptions, $denseOptions, $targetOptions, $longOptions)) {
+            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $batchGateOptions, $workOptions, $commandsOptions, $denseOptions, $targetOptions, $controlOptions, $longOptions)) {
         if ([math]::Abs($options.MinFreeGB - $expectedMinFreeGB) -gt 0.0000001 -or
             $options.GuardPollSeconds -ne 1) {
             throw 'CP-02I I4.6 all bounded first-boot test profiles must use exactly 500 MiB and 1-second polling.'
@@ -375,6 +384,15 @@ if ($SelfTest) {
         $targetOptions.GuardPollSeconds -ne 1 -or
         $targetOptions.MaxSeconds -ne 120) {
         throw 'I6.2 target compute must capture only one shader outside shareable logs, retaining I6.1 sampling and 500 MiB guard.'
+    }
+    if ($targetOptions.More.ContainsKey('VICTORY_D3D12_BACKGROUND') -or
+        $targetOptions.More.ContainsKey('VICTORY_GPU_EMPTY_CONTROLS') -or
+        $controlOptions.More.VICTORY_D3D12_BACKGROUND -ne '0' -or
+        $controlOptions.More.VICTORY_GPU_EMPTY_CONTROLS -ne '1' -or
+        $controlOptions.More.Count -ne ($targetOptions.More.Count + 2) -or
+        $controlOptions.MinFreeGB -ne $targetOptions.MinFreeGB -or
+        $controlOptions.GuardPollSeconds -ne 1) {
+        throw 'I6.4 background OFF and timestamp-only control must be opt-in and reach the lower-level launcher through -More; 500 MiB guard unchanged.'
     }
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
@@ -541,6 +559,8 @@ $metadata = @(
     "I5.4 sampled indirect mesh phases: $([bool]$GpuMeshPhases)",
     "I6.1 GPU hotspot sampling: 1/$GpuSampleEvery host lists",
     "I6.2 target compute hash and private local capture: $(if ($TargetComputeHash) { $TargetComputeHash } else { 'off' })",
+    "I6.4 D3D12 background disable requested: $([bool]$D3D12BackgroundOff)",
+    "I6.4 adjacent empty GPU timestamp controls: $([bool]$GpuEmptyControls)",
     "I5.6 GPU zero-work count gate: $([bool]$MeshCountGate)",
     "I5.7 mesh-output buffer (MiB): $MeshOutputMB",
     "I5.8 batched GPU mesh arguments: $([bool]$MeshBatchArgs)",
@@ -606,6 +626,12 @@ if ($TargetComputeHash -and $TargetComputeHash -cnotmatch '^[0-9a-fA-F]{16}$') {
 }
 if ($Run -and $TargetComputeHash -and (-not $GpuHotspots -or -not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans)) {
     throw 'I6.2 target compute requires Safe, DRED faults-only and GPU hotspots, without WPR or GPU spans.'
+}
+if ($Run -and $GpuEmptyControls -and (-not $TargetComputeHash -or -not $GpuHotspots)) {
+    throw 'I6.4 empty GPU controls require a target compute hash and GPU hotspots.'
+}
+if ($Run -and $D3D12BackgroundOff -and (-not $DredFaults -or -not $GpuHotspots -or $Performance -or $WprTraceGuard -or $GpuSpans)) {
+    throw 'I6.4 background experiment requires Safe + DRED faults-only GPU hotspots without WPR or GPU spans.'
 }
 if ($Run -and $MeshCommands -and (-not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans -or $MeshWorkCensus)) {
     throw 'I6.1 -MeshCommands requires Safe + DRED faults-only without WPR, GPU spans or manual work markers.'
@@ -688,6 +714,12 @@ if ($GpuHotspots) {
 if ($TargetComputeHash) {
     Write-Warning 'I6.2 saves selected proprietary shader binaries ONLY to the local private-shaders-DO-NOT-UPLOAD folder, outside shareable logs. Do not upload that folder.'
 }
+if ($D3D12BackgroundOff) {
+    Write-Warning 'I6.4 requests D3D12 background processing OFF. Verify I6.4 host log requested=true applied=true; a failed device/API request is not a valid OFF test.'
+}
+if ($GpuEmptyControls) {
+    Write-Warning 'I6.4 inserts two additional timestamp-only intervals around sampled target Dispatch calls; no additional draw or Dispatch. This diagnostic perturbs timing and is not an FPS benchmark.'
+}
 if ($GpuMeshPhases) {
     Write-Warning 'CP-02I I5.4 additionally timestamps bounded mesh-emulator stages; not a performance optimization or a comparable FPS benchmark.'
 }
@@ -729,6 +761,8 @@ if ($WprTraceGuard) { $mode += ' + I4.5 WPR capture' }
 if ($DredFaults) { $mode += ' + I4.9 DRED faults-only' } else { $mode += ' + DRED light' }
 if ($GpuSpans) { $mode += ' + I5.1 GPU submission timestamps' }
 if ($GpuHotspots) { $mode += ' + I5.3 GPU command/pipeline totals' }
+if ($D3D12BackgroundOff) { $mode += ' + I6.4 D3D12 background OFF (requested)' }
+if ($GpuEmptyControls) { $mode += ' + I6.4 empty GPU timestamp controls' }
 if ($GpuMeshPhases) { $mode += ' + I5.4 indirect mesh phase breakdown' }
 if ($MeshCountGate) { $mode += ' + I5.6 GPU zero-work count gate' }
 if ($MeshOutputMB -ne 64) { $mode += " + I5.7 mesh output $MeshOutputMB MiB" }
@@ -742,7 +776,7 @@ $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch

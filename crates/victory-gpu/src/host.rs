@@ -1033,16 +1033,27 @@ fn create() -> windows::core::Result<Host> {
         // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
         // whether the card is slower with the shaders it then keeps is not
         // known.
-        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
-            && let Ok(device6) = device.cast::<ID3D12Device6>()
-        {
-            let set = device6.SetBackgroundProcessingMode(
-                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
-                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
-                None,
-                None,
-            );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
+        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0") {
+            match device.cast::<ID3D12Device6>() {
+                Ok(device6) => {
+                    let result = device6.SetBackgroundProcessingMode(
+                        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                        None,
+                        None,
+                    );
+                    tracing::info!(
+                        requested = true,
+                        applied = result.is_ok(),
+                        error = ?result.err(),
+                        "I6.4 D3D12 background processing experiment"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(requested = true, applied = false, error = ?err,
+                        "I6.4 D3D12 background processing experiment: device6 unavailable");
+                }
+            }
         }
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
@@ -6531,7 +6542,17 @@ impl HostList {
     pub(crate) fn profile_target_dispatch(&self, hash: &str) -> bool {
         self.hotspot.is_some()
             && hotspots::target_dispatch_matches(hash)
-            && self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() < hotspots::STAMPS as usize - 2
+            && hotspots::target_note_room(
+                self.notes.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                hotspots::empty_controls_on(),
+            )
+    }
+
+    /// I6.4: no-op GPU work reference, using only consecutive timestamp
+    /// markers already supported by the sampled list's timestamp heap.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn empty_control_timestamps(&self) -> bool {
+        hotspots::empty_controls_on()
     }
 
     /// Reserve an entire multi-slice mesh call or leave it unchanged. Each

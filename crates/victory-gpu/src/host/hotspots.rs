@@ -67,6 +67,22 @@ pub(super) fn target_dispatch_on() -> bool {
     std::env::var_os("VICTORY_TARGET_DISPATCH_HASH").is_some()
 }
 
+/// I6.4: two adjacent timestamp-only intervals around each sampled target
+/// Dispatch. No extra draw or Dispatch is submitted, and the title's
+/// command stream is unchanged apart from diagnostic timestamp queries.
+pub(super) fn empty_controls_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        on() && target_dispatch_on() && std::env::var_os("VICTORY_GPU_EMPTY_CONTROLS").is_some_and(|v| v == "1")
+    })
+}
+
+/// Leave room for all markers of one target call, plus the final timestamp.
+/// Never partially bracket a Dispatch near the per-list query-heap limit.
+pub(super) fn target_note_room(notes: usize, empty_controls: bool) -> bool {
+    notes < STAMPS as usize - if empty_controls { 4 } else { 2 }
+}
+
 /// Reserve the *entire* indirect mesh call before splitting it. Do not
 /// partially instrument a multi-slice call and charge its unmarked tail to
 /// a draw or setup stage. Rejected calls keep their original whole interval.
@@ -101,6 +117,8 @@ struct Window {
     mesh_phases: [Total; 3],
     target_dispatch: Total,
     after_target: Total,
+    empty_before: Total,
+    empty_after: Total,
 }
 
 #[derive(Clone)]
@@ -115,6 +133,7 @@ struct Total {
     calls: u64,
     ms: f64,
     max_ms: f64,
+    over_2ms: u64,
 }
 
 static WINDOW: Mutex<Window> = Mutex::new(Window {
@@ -125,9 +144,11 @@ static WINDOW: Mutex<Window> = Mutex::new(Window {
     by_pipeline: BTreeMap::new(),
     unranked_intervals: 0,
     unranked_ms: 0.0,
-    mesh_phases: [const { Total { calls: 0, ms: 0.0, max_ms: 0.0 } }; 3],
-    target_dispatch: Total { calls: 0, ms: 0.0, max_ms: 0.0 },
-    after_target: Total { calls: 0, ms: 0.0, max_ms: 0.0 },
+    mesh_phases: [const { Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 } }; 3],
+    target_dispatch: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
+    after_target: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
+    empty_before: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
+    empty_after: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
 });
 
 const MESH_PHASE_NAMES: [&str; 3] = ["arguments", "compute", "draw"];
@@ -175,6 +196,10 @@ fn pipeline_key(note: &str) -> String {
         "I62 target compute dispatch"
     } else if note.starts_with("I62 after target compute dispatch ") {
         "I62 after target compute dispatch"
+    } else if note.starts_with("I64 empty before target dispatch ") {
+        "I64 empty before target dispatch"
+    } else if note.starts_with("I64 empty after target dispatch ") {
+        "I64 empty after target dispatch"
     } else if note.starts_with("mesh ") {
         "mesh as compute"
     } else if note.starts_with("dispatch ") {
@@ -225,11 +250,16 @@ impl Window {
             total.calls += 1;
             total.ms += ms;
             total.max_ms = total.max_ms.max(ms);
+            total.over_2ms += u64::from(ms >= 2.0);
         }
         let target = if description.starts_with("I62 target compute dispatch ") {
             Some(&mut self.target_dispatch)
         } else if description.starts_with("I62 after target compute dispatch ") {
             Some(&mut self.after_target)
+        } else if description.starts_with("I64 empty before target dispatch ") {
+            Some(&mut self.empty_before)
+        } else if description.starts_with("I64 empty after target dispatch ") {
+            Some(&mut self.empty_after)
         } else {
             None
         };
@@ -237,14 +267,16 @@ impl Window {
             total.calls += 1;
             total.ms += ms;
             total.max_ms = total.max_ms.max(ms);
+            total.over_2ms += u64::from(ms >= 2.0);
         }
         let key = pipeline_key(description);
         if let Some(total) = self.by_pipeline.get_mut(&key) {
             total.calls += 1;
             total.ms += ms;
             total.max_ms = total.max_ms.max(ms);
+            total.over_2ms += u64::from(ms >= 2.0);
         } else if self.by_pipeline.len() < MAX_PIPELINES {
-            self.by_pipeline.insert(key, Total { calls: 1, ms, max_ms: ms });
+            self.by_pipeline.insert(key, Total { calls: 1, ms, max_ms: ms, over_2ms: u64::from(ms >= 2.0) });
         } else {
             // Keep the overall denominator even if cardinality exceeds the
             // bound; never silently give unattributed time to one pipeline.
@@ -316,10 +348,24 @@ pub(super) fn line() {
             exact_dispatch_calls = window.target_dispatch.calls,
             exact_dispatch_gpu_ms = format_args!("{:.3}", window.target_dispatch.ms),
             exact_dispatch_max_gpu_ms = format_args!("{:.3}", window.target_dispatch.max_ms),
+            exact_dispatch_over_2ms = window.target_dispatch.over_2ms,
             after_dispatch_calls = window.after_target.calls,
             after_dispatch_gpu_ms = format_args!("{:.3}", window.after_target.ms),
             after_dispatch_max_gpu_ms = format_args!("{:.3}", window.after_target.max_ms),
             "I6.2 target compute GPU intervals (exact Dispatch bracket vs following unmarked commands; sampled lists only)"
+        );
+    }
+    if empty_controls_on() {
+        tracing::info!(
+            before_calls = window.empty_before.calls,
+            before_gpu_ms = format_args!("{:.3}", window.empty_before.ms),
+            before_max_gpu_ms = format_args!("{:.3}", window.empty_before.max_ms),
+            before_over_2ms = window.empty_before.over_2ms,
+            after_calls = window.empty_after.calls,
+            after_gpu_ms = format_args!("{:.3}", window.empty_after.ms),
+            after_max_gpu_ms = format_args!("{:.3}", window.empty_after.max_ms),
+            after_over_2ms = window.empty_after.over_2ms,
+            "I6.4 empty GPU timestamp intervals around target Dispatch (zero commands between each adjacent timestamp pair)"
         );
     }
     if mesh_phases_on() {
@@ -356,7 +402,7 @@ pub(super) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Slow, Window, compact, keep_top, pipeline_key, reserve_mesh_slices, MAX_PIPELINES, TOP, TOP_TOTAL};
+    use super::{Slow, Window, compact, keep_top, pipeline_key, reserve_mesh_slices, target_note_room, MAX_PIPELINES, STAMPS, TOP, TOP_TOTAL};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
@@ -438,6 +484,32 @@ mod tests {
         assert_eq!(w.after_target.ms, 2.675);
         assert_eq!(w.ticks_ms, 2.8);
         assert_eq!(w.by_pipeline.len(), 2);
+    }
+
+    #[test]
+    fn empty_timestamp_controls_do_not_hide_target_or_following_gpu_work() {
+        let mut w = Window::default();
+        let shader = "[compute a33242afca01d943]";
+        w.add(16, 0.002, &format!("I64 empty before target dispatch {shader}"));
+        w.add(16, 2.800, &format!("I62 target compute dispatch 1x1x1 {shader}"));
+        w.add(16, 0.003, &format!("I64 empty after target dispatch {shader}"));
+        w.add(16, 0.125, &format!("I62 after target compute dispatch {shader}"));
+        assert_eq!((w.empty_before.calls, w.empty_before.ms), (1, 0.002));
+        assert_eq!((w.empty_after.calls, w.empty_after.ms), (1, 0.003));
+        assert_eq!((w.target_dispatch.calls, w.target_dispatch.ms), (1, 2.800));
+        assert_eq!(w.target_dispatch.over_2ms, 1);
+        assert_eq!(w.empty_before.over_2ms + w.empty_after.over_2ms, 0);
+        assert_eq!((w.after_target.calls, w.after_target.ms), (1, 0.125));
+        assert_eq!(w.intervals, 4);
+        assert!((w.ticks_ms - 2.930).abs() < 1e-9);
+    }
+
+    #[test]
+    fn control_timestamp_budget_reserves_all_four_markers_and_the_closing_stamp() {
+        assert!(target_note_room(STAMPS as usize - 5, true));
+        assert!(!target_note_room(STAMPS as usize - 4, true));
+        assert!(target_note_room(STAMPS as usize - 3, false));
+        assert!(!target_note_room(STAMPS as usize - 2, false));
     }
 
     #[test]

@@ -2988,12 +2988,23 @@ impl State {
         // of charging them to the selected compute shader.
         #[cfg(feature = "diagnostics")]
         if target_sampled {
+            // I6.4 optional paired reference: these two successive GPU
+            // timestamps have no title GPU command between them. This note
+            // is immediately followed by the target's starting timestamp.
+            if list.empty_control_timestamps() {
+                list.note_op(|| format!("I64 empty before target dispatch [compute {}]", target_hash.unwrap_or("")));
+            }
             list.note_op(|| format!("I62 target compute dispatch {x}x{y}x{z} [compute {}]", target_hash.unwrap_or("")));
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         if target_sampled {
+            if list.empty_control_timestamps() {
+                // Immediately after Dispatch, another pair of timestamp
+                // markers has zero GPU commands between them.
+                list.note_op(|| format!("I64 empty after target dispatch [compute {}]", target_hash.unwrap_or("")));
+            }
             list.note_op(|| format!("I62 after target compute dispatch [compute {}]", target_hash.unwrap_or("")));
         }
         self.buffers_written();
