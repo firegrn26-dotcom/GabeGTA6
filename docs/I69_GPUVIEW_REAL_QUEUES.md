@@ -75,6 +75,10 @@ consume measurable time before selecting an optimization.
 
 This recorder stages GPUView's own `Log.cmd` and its helpers in the private run
 folder to prevent overwriting existing traces in the ADK installation. It
+passes the installed physical RAM size through `TRACE_LOGGING_MEMORY` because
+the Microsoft batch file otherwise searches for an **English** line in
+`systeminfo.exe`, which is absent on Russian Windows. This value is used only
+to size ETW buffers, never to alter the 500-MiB game memory watchdog. It
 requires an installed Windows Performance Toolkit (`GPUView.exe`, `Log.cmd`,
 `xperf.exe`) and at least 8 GiB free **disk space** to begin the trace. This
 disk preflight does not alter the game's RAM watchdog. Do not run WPR or another

@@ -67,6 +67,18 @@ try {
         throw "GPUView requires at least 8 GiB free DISK space before capture on $volume."
     }
 
+    # Microsoft's GPUView Log.cmd parses an ENGLISH 'Total Physical Memory'
+    # line from systeminfo.exe. On Russian Windows that findstr returns no
+    # value and CMD fails with '4000 was unexpected at this time'. Log.cmd
+    # explicitly supports this variable as a nonempty override. Supply TOTAL
+    # installed physical RAM, not current free RAM and not the game's watchdog.
+    $physicalMemory = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+    $totalMemoryMiB = [int][math]::Floor([double]$physicalMemory / 1MB)
+    if ($totalMemoryMiB -lt 2048 -or $totalMemoryMiB -gt 1048576) {
+        throw "GPUView could not determine a valid installed RAM capacity: $totalMemoryMiB MiB."
+    }
+    $env:TRACE_LOGGING_MEMORY = [string]$totalMemoryMiB
+
     if (Test-Path -LiteralPath $staged) { throw "Refusing to reuse GPUView staging folder: $staged" }
     New-Item -ItemType Directory -Path $staged -ErrorAction Stop | Out-Null
     # Preserve every helper and plugin expected by the installed Log.cmd.
@@ -89,6 +101,7 @@ try {
         "Private ETL directory: $staged",
         "Delay after game-start marker: $DelaySeconds s",
         "Max trace length: $CaptureSeconds s",
+        "Installed physical RAM given to localized Log.cmd: $totalMemoryMiB MiB",
         'This process never launches or modifies the game.'
     ) | Set-Content -LiteralPath $readyMarker -Encoding UTF8
 
