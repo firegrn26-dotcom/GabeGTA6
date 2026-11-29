@@ -3575,6 +3575,8 @@ impl State {
         // dispatch/draw commands. The CPU never reads the title's group count.
         let count_gate = crate::mesh_args::count_gate_on();
         #[cfg(feature = "diagnostics")]
+        let mut command_census = crate::host::mesh_commands::Call::new(&p.name, max, capacity);
+        #[cfg(feature = "diagnostics")]
         let phases = {
             let potential_slices = max.saturating_mul(65_535u32.div_ceil(capacity));
             let phases = list.profile_mesh_slices(potential_slices);
@@ -3603,17 +3605,25 @@ impl State {
             let args = crate::mesh_args::write(list, record, m.max_primitives, capacity, group_base);
             // SAFETY: as above.
             unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, read, arguments)]) };
+            #[cfg(feature = "diagnostics")]
+            command_census.arguments_attempted();
             // Our pipeline replaced the list's.
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
             let Some(args) = args else {
                 return i > 0;
             };
+            #[cfg(feature = "diagnostics")]
+            command_census.arguments_generated();
             std::mem::swap(&mut self.compute, &mut self.graphics);
             let bound = self.bind(list, &m.compute, true);
             std::mem::swap(&mut self.compute, &mut self.graphics);
+            #[cfg(feature = "diagnostics")]
+            command_census.compute_bind(bound);
             if !bound {
                 crate::mesh_args::done(list);
+                #[cfg(feature = "diagnostics")]
+                command_census.arguments_done();
                 return i > 0;
             }
             #[cfg(feature = "diagnostics")]
@@ -3659,6 +3669,8 @@ impl State {
                 }
                 self.mesh_scissor(list, false);
             }
+            #[cfg(feature = "diagnostics")]
+            command_census.slice(drawn, u64::from(out.is_some()) + u64::from(first_word.is_some()));
             // SAFETY: as above.
             unsafe {
                 l.ResourceBarrier(&[crate::host::transition(
@@ -3668,6 +3680,8 @@ impl State {
                 )]);
             }
             crate::mesh_args::done(list);
+            #[cfg(feature = "diagnostics")]
+            command_census.arguments_done();
             if !drawn {
                 return i > 0;
             }
@@ -3726,6 +3740,8 @@ impl State {
         // batched-argument dispatch. The I5.8 baseline still passes None.
         let batch_count_gate = crate::mesh_args::batch_count_gate_on();
         #[cfg(feature = "diagnostics")]
+        let mut command_census = crate::host::mesh_commands::Call::new(&p.name, max, capacity);
+        #[cfg(feature = "diagnostics")]
         let phases = {
             let potential_slices = max.saturating_mul(slices);
             let phases = list.profile_mesh_slices(potential_slices);
@@ -3758,11 +3774,15 @@ impl State {
                 let args = crate::mesh_args::write_batch(list, record, m.max_primitives, capacity, group_base, n);
                 // SAFETY: as above.
                 unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, read, arguments)]) };
+                #[cfg(feature = "diagnostics")]
+                command_census.arguments_attempted();
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 let Some(args) = args else {
                     return i > 0;
                 };
+                #[cfg(feature = "diagnostics")]
+                command_census.arguments_generated();
 
                 for j in 0..n {
                     let slice_base = group_base + j * capacity;
@@ -3777,8 +3797,12 @@ impl State {
                     std::mem::swap(&mut self.compute, &mut self.graphics);
                     let bound = self.bind(list, &m.compute, true);
                     std::mem::swap(&mut self.compute, &mut self.graphics);
+                    #[cfg(feature = "diagnostics")]
+                    command_census.compute_bind(bound);
                     if !bound {
                         crate::mesh_args::done(list);
+                        #[cfg(feature = "diagnostics")]
+                        command_census.arguments_done();
                         return i > 0;
                     }
                     #[cfg(feature = "diagnostics")]
@@ -3818,6 +3842,8 @@ impl State {
                         }
                         self.mesh_scissor(list, false);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    command_census.slice(drawn, u64::from(out.is_some()) + u64::from(first_word.is_some()));
                     // SAFETY: let the next compute slice overwrite the same
                     // mesh-output buffer only after this draw has read it.
                     unsafe {
@@ -3829,10 +3855,14 @@ impl State {
                     }
                     if !drawn {
                         crate::mesh_args::done(list);
+                        #[cfg(feature = "diagnostics")]
+                        command_census.arguments_done();
                         return i > 0;
                     }
                 }
                 crate::mesh_args::done(list);
+                #[cfg(feature = "diagnostics")]
+                command_census.arguments_done();
             }
         }
         if self.topology_set {

@@ -11,12 +11,14 @@ param(
     [switch]$GpuSpans,
     [switch]$GpuHotspots,
     [switch]$GpuMeshPhases,
+    [ValidateSet(4,16)][int]$GpuSampleEvery = 16,
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
     [switch]$MeshWorkCensus,
+    [switch]$MeshCommands,
     [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
-    [ValidateRange(30, 120)][int]$MaxSeconds = 90,
+    [ValidateRange(30, 240)][int]$MaxSeconds = 90,
     [string]$LogDir = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -26,7 +28,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -59,6 +61,12 @@ if ($GpuHotspots -and ($Wpr -or $Performance -or -not $DredFaults -or $GpuSpans)
 }
 if ($GpuMeshPhases -and -not $GpuHotspots) {
     throw 'I5.4 -GpuMeshPhases requires -GpuHotspots (and the existing Safe + -DredFaults profile).'
+}
+if ($GpuSampleEvery -ne 16 -and -not $GpuHotspots) {
+    throw 'I6.1 -GpuSampleEvery 4 requires -GpuHotspots.'
+}
+if ($MeshCommands -and (-not $DredFaults -or $Wpr -or $Performance -or $GpuSpans -or $MeshWorkCensus)) {
+    throw 'I6.1 -MeshCommands requires Safe + -DredFaults, without WPR, Performance, -GpuSpans or -MeshWorkCensus.'
 }
 if ($MeshWorkCensus -and (-not $DredFaults -or $Wpr -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases)) {
     throw 'I5.9 -MeshWorkCensus requires Safe + -DredFaults, without WPR, Performance or GPU timestamp experiments.'
@@ -109,12 +117,13 @@ try {
     Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
     Write-Host "I5.0 renderer mode: $(if ($Performance) { 'PERFORMANCE (opt-in, experimental)' } else { 'Safe (reference)' })" 
     Write-Host "I5.1 GPU timestamps: $(if ($GpuSpans) { 'ON (diagnostic, not an FPS benchmark)' } else { 'off' })"
-    Write-Host "I5.2/I5.3 GPU command/pipeline hotspots: $(if ($GpuHotspots) { 'ON (1/16 host lists; diagnostic, not an FPS benchmark)' } else { 'off' })"
+    Write-Host "I5.2/I5.3 GPU command/pipeline hotspots: $(if ($GpuHotspots) { "ON (1/$GpuSampleEvery host lists; diagnostic, not an FPS benchmark)" } else { 'off' })"
     Write-Host "I5.4 indirect mesh phase breakdown: $(if ($GpuMeshPhases) { 'ON (bounded; extra GPU timestamps)' } else { 'off' })"
     Write-Host "I5.6 GPU zero-group count gate: $(if ($MeshCountGate) { 'ON (experimental performance A/B)' } else { 'off (reference)' })"
     Write-Host "I5.8 batched mesh arguments: $(if ($MeshBatchArgs) { 'ON (up to 64 slices per argument dispatch)' } else { 'off (I5.7 reference)' })"
     Write-Host "I6.0 batched zero-work command counts: $(if ($MeshBatchCountGate) { 'ON (experimental; both indirect commands read GPU count)' } else { 'off (I5.8 reference)' })"
     Write-Host "I5.9 GPU work census + manual scene markers: $(if ($MeshWorkCensus) { 'ON (GPU readback sample; F9 cutscene, F10 gameplay; NOT an FPS benchmark)' } else { 'off' })"
+    Write-Host "I6.1 CPU command census + automatic frame fingerprints: $(if ($MeshCommands) { 'ON (mesh fallback only; NO manual markers; not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.7 mesh output buffer: $MeshOutputMB MiB $(if ($MeshOutputMB -eq 64) { '(reference)' } else { '(opt-in capacity experiment)' })"
     Write-Host "I4.9 DRED A/B mode: $(if ($DredFaults) { 'faults-only (no auto-breadcrumbs)' } else { 'light (historical auto-breadcrumbs)' })" 
     Write-Host "Logs: $LogDir"
@@ -133,10 +142,12 @@ try {
     if ($GpuSpans) { $launch.GpuSpans = $true }
     if ($GpuHotspots) { $launch.GpuHotspots = $true }
     if ($GpuMeshPhases) { $launch.GpuMeshPhases = $true }
+    if ($GpuSampleEvery -ne 16) { $launch.GpuSampleEvery = $GpuSampleEvery }
     if ($MeshCountGate) { $launch.MeshCountGate = $true }
     if ($MeshBatchArgs) { $launch.MeshBatchArgs = $true }
     if ($MeshBatchCountGate) { $launch.MeshBatchCountGate = $true }
     if ($MeshWorkCensus) { $launch.MeshWorkCensus = $true }
+    if ($MeshCommands) { $launch.MeshCommands = $true }
     if ($MeshOutputMB -ne 64) { $launch.MeshOutputMB = $MeshOutputMB }
 
     if ($Wpr) {

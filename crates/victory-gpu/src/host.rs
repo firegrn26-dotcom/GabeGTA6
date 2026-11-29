@@ -3940,6 +3940,8 @@ mod card_steps;
 mod hotspots;
 #[cfg(feature = "diagnostics")]
 mod mesh_census;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod mesh_commands;
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn mesh_phases_on_for_census() -> bool {
@@ -9488,6 +9490,8 @@ impl Meter {
             crate::draw::mesh_phase_line(frames);
             #[cfg(feature = "diagnostics")]
             mesh_census::line(frames);
+            #[cfg(feature = "diagnostics")]
+            mesh_commands::line(frames);
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);

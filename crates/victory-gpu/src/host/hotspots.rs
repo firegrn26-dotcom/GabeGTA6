@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// Maximum timestamp slots per sampled list, including its closing stamp.
 pub(super) const STAMPS: u32 = 1024;
-const EVERY: u64 = 16;
+const DEFAULT_EVERY: u64 = 16;
 const TOP: usize = 6;
 const TOP_TOTAL: usize = 8;
 const TOP_PHASE_PIPELINES: usize = 3;
@@ -38,6 +38,16 @@ pub(super) fn mesh_phases_on() -> bool {
     *ON.get_or_init(|| on() && std::env::var_os("VICTORY_MESH_PHASES").is_some_and(|v| v == "1"))
 }
 
+/// I6.1: opt-in 1/4 deep sampling. The reference 1/16 sampling remains the
+/// default; this setting never changes unsampled command list execution.
+pub(super) fn every() -> u64 {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    *EVERY.get_or_init(|| match std::env::var("VICTORY_CARD_HOTSPOTS_EVERY").as_deref() {
+        Ok("4") => 4,
+        _ => DEFAULT_EVERY,
+    })
+}
+
 /// Reserve the *entire* indirect mesh call before splitting it. Do not
 /// partially instrument a multi-slice call and charge its unmarked tail to
 /// a draw or setup stage. Rejected calls keep their original whole interval.
@@ -57,7 +67,7 @@ pub(super) fn sample() -> Option<u64> {
         return None;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    id.is_multiple_of(EVERY).then_some(id)
+    id.is_multiple_of(every()).then_some(id)
 }
 
 #[derive(Default)]
@@ -227,7 +237,8 @@ pub(super) fn line() {
         lists = window.lists,
         command_intervals = window.intervals,
         sampled_gpu_ms = format_args!("{:.1}", window.ticks_ms),
-        "I5.2 sampled GPU command intervals (1/16 host lists, reset after completion; not full-frame GPU time)"
+        every = every(),
+        "I5.2/I6.1 sampled GPU command intervals (1/every host lists, reset after completion; not full-frame GPU time)"
     );
     for slow in window.top {
         tracing::info!(

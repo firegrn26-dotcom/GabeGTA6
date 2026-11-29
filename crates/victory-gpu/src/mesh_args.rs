@@ -390,4 +390,30 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn i61_mesh_boundary_cases_preserve_exact_slice_counts_and_order() {
+        // CPU oracle for the same saturating expression used by the GPU
+        // argument generator. This does NOT replace a real GPU readback test.
+        for capacity in [1u32, 183, 1024, 16_384, 65_535] {
+            let bases: Vec<u32> = batches(capacity, 65_535).map(|(base, _)| base).collect();
+            let at_capacity_minus_one = capacity.saturating_sub(1);
+            for groups in [0, 1, 183, at_capacity_minus_one, capacity, capacity.saturating_add(1), 65_535] {
+                let groups = groups.min(65_535);
+                let mut recovered = 0u64;
+                let mut nonzero_slices = 0u32;
+                for &base in &bases {
+                    let slice = if groups > base { (groups - base).min(capacity) } else { 0 };
+                    if slice > 0 { nonzero_slices += 1; }
+                    // No slice may overlap its predecessor or exceed the
+                    // allocated output capacity for one mesh dispatch.
+                    assert!(slice <= capacity);
+                    recovered += u64::from(slice);
+                }
+                assert_eq!(recovered, u64::from(groups), "capacity={capacity}, groups={groups}");
+                assert_eq!(nonzero_slices, groups.div_ceil(capacity), "capacity={capacity}, groups={groups}");
+                assert_eq!(bases.len(), 65_535u32.div_ceil(capacity) as usize);
+            }
+        }
+    }
 }
