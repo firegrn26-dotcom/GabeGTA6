@@ -84,7 +84,7 @@ try {
     Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
     Write-Host "I5.0 renderer mode: $(if ($Performance) { 'PERFORMANCE (opt-in, experimental)' } else { 'Safe (reference)' })" 
     Write-Host "I5.1 GPU timestamps: $(if ($GpuSpans) { 'ON (diagnostic, not an FPS benchmark)' } else { 'off' })"
-    Write-Host "I5.2 GPU command hotspots: $(if ($GpuHotspots) { 'ON (1/16 host lists; diagnostic, not an FPS benchmark)' } else { 'off' })"
+    Write-Host "I5.2/I5.3 GPU command/pipeline hotspots: $(if ($GpuHotspots) { 'ON (1/16 host lists; diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I4.9 DRED A/B mode: $(if ($DredFaults) { 'faults-only (no auto-breadcrumbs)' } else { 'light (historical auto-breadcrumbs)' })" 
     Write-Host "Logs: $LogDir"
 

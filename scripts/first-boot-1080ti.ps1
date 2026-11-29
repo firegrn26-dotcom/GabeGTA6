@@ -27,6 +27,8 @@
 # Safe DRED faults-only diagnostics. Extra D3D12 commands affect throughput.
 # CP-02I I5.2 -GpuHotspots: sample GPU commands in 1/16 host lists, with
 # delayed readback after completion. Does not serialize submissions.
+# CP-02I I5.3: the same opt-in also sums intervals by pipeline; repeated
+# short commands can be more expensive than one peak interval.
 # CP-02I I4.9 -DredFaults: compare DRED page-fault-only vs historical
 # auto-breadcrumbs light mode, without changing any RAM watchdog setting.
 # CP-02I I4.6: user-requested universal 500-MiB free-RAM watchdog for every
@@ -385,6 +387,7 @@ $metadata = @(
     'I5.0 title-present FPS heartbeat: enabled (5-second samples)',
     "I5.1 GPU submission timestamps: $([bool]$GpuSpans)",
     "I5.2 sampled GPU command hotspots: $([bool]$GpuHotspots)",
+    "I5.3 sampled pipeline GPU-time totals: $([bool]$GpuHotspots)",
     'I4.6 free-RAM watchdog limit (MiB): 500 (all bounded test modes)',
     'I4.6 free-RAM watchdog poll interval (seconds): 1',
     "GPU cache: $env:VICTORY_CACHE_DIR",
@@ -502,7 +505,7 @@ if ($GpuSpans) {
     Write-Warning 'CP-02I I5.1 GPU timestamp lists add D3D12 work and delay measurements by up to 512 submissions; NOT a comparable FPS benchmark.'
 }
 if ($GpuHotspots) {
-    Write-Warning 'CP-02I I5.2 samples timestamps and shader descriptions in 1/16 host lists, reads them only after GPU completion; NOT a comparable FPS benchmark.'
+    Write-Warning 'CP-02I I5.2/I5.3 samples timestamps and grouped shader costs in 1/16 host lists, reads after GPU completion; NOT a comparable FPS benchmark.'
 }
 if ($WprTraceGuard) {
     Write-Warning 'CP-02I I4.5 WPR: the game watchdog is 500 MiB/1 s, but the separate elevated WPR recorder still stops tracing at under 6 GiB free RAM. This is not an FPS benchmark.'
@@ -519,7 +522,7 @@ if ($HeapBoundary) { $mode += ' + I4.4 default heap boundary' }
 if ($WprTraceGuard) { $mode += ' + I4.5 WPR capture' }
 if ($DredFaults) { $mode += ' + I4.9 DRED faults-only' } else { $mode += ' + DRED light' }
 if ($GpuSpans) { $mode += ' + I5.1 GPU submission timestamps' }
-if ($GpuHotspots) { $mode += ' + I5.2 GPU command hotspots' }
+if ($GpuHotspots) { $mode += ' + I5.3 GPU command/pipeline totals' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
 $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
