@@ -12,6 +12,9 @@
 //! I5.8 optionally generates up to 64 consecutive slices' arguments with
 //! one GPU shader dispatch and keeps their distinct indirect records readable
 //! through the whole batch. The output draw/dispatch order is unchanged.
+//! I6.0 optionally emits GPU command counts *in that same batched dispatch*;
+//! zero slices then cause both ExecuteIndirect calls to read a zero count.
+//! No extra shader dispatch or GPU-to-CPU synchronization is introduced.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -27,6 +30,9 @@ pub(crate) const COUNT_AT: u64 = 32;
 /// I5.8: two 16-byte indirect records per potential slice.
 pub(crate) const BATCH_STRIDE: u64 = 32;
 pub(crate) const BATCH_LIMIT: u32 = 64;
+/// I6.0: separate 32-bit command counts follow all 64 argument pairs.
+pub(crate) const BATCH_COUNTS_AT: u64 = BATCH_STRIDE * BATCH_LIMIT as u64;
+pub(crate) const BATCH_COUNT_STRIDE: u64 = 4;
 
 pub(crate) fn count_gate_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -40,6 +46,15 @@ pub(crate) fn batch_args_on() -> bool {
         // layout. If both switches are present, retain the I5.6 behavior.
         !count_gate_on()
             && std::env::var_os("VICTORY_MESH_BATCH_ARGS").is_some_and(|v| v == "1")
+    })
+}
+
+/// Only meaningful together with the I5.8 batched arguments path.
+pub(crate) fn batch_count_gate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        batch_args_on()
+            && std::env::var_os("VICTORY_MESH_BATCH_COUNT_GATE").is_some_and(|v| v == "1")
     })
 }
 
@@ -73,6 +88,10 @@ void main() {
         uint at = i * 32u;
         args.Store3(at, uint3(groups, 1, 1));
         args.Store4(at + 16u, uint4(groups * max_primitives * 3u, 1, 0, 0));
+#if I60_BATCH_COUNT_GATE
+        // Offset 2048 is after all 64 pairs of 32-byte argument records.
+        args.Store(2048u + i * 4u, groups != 0u ? 1u : 0u);
+#endif
     }
 #else
     uint groups = total > base ? min(total - base, capacity) : 0u;
@@ -112,7 +131,9 @@ fn make() -> windows::core::Result<Made> {
     let host = host().ok_or_else(windows::core::Error::empty)?;
     let device = &host.device;
     // Keep the original 32-byte single-slice baseline when no opt-in is set.
-    let source = if batch_args_on() {
+    let source = if batch_count_gate_on() {
+        format!("#define I58_BATCH_ARGS 1\n#define I60_BATCH_COUNT_GATE 1\n{SOURCE}")
+    } else if batch_args_on() {
         format!("#define I58_BATCH_ARGS 1\n{SOURCE}")
     } else if count_gate_on() {
         format!("#define I56_COUNT_GATE 1\n{SOURCE}")
@@ -149,7 +170,15 @@ fn make() -> windows::core::Result<Made> {
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
     let args = host
-        .uav_buffer(if batch_args_on() { u64::from(BATCH_LIMIT) * BATCH_STRIDE } else if count_gate_on() { 36 } else { 32 })
+        .uav_buffer(if batch_count_gate_on() {
+            BATCH_COUNTS_AT + BATCH_COUNT_STRIDE * u64::from(BATCH_LIMIT)
+        } else if batch_args_on() {
+            BATCH_COUNTS_AT
+        } else if count_gate_on() {
+            36
+        } else {
+            32
+        })
         .ok_or_else(windows::core::Error::empty)?;
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
@@ -263,7 +292,7 @@ pub(crate) fn done(list: &HostList) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BATCH_LIMIT, BATCH_STRIDE, COUNT_AT, DISPATCH_AT, DRAW_AT, SOURCE, batches};
+    use super::{BATCH_COUNT_STRIDE, BATCH_COUNTS_AT, BATCH_LIMIT, BATCH_STRIDE, COUNT_AT, DISPATCH_AT, DRAW_AT, SOURCE, batches};
 
     #[test]
     fn count_gate_offset_does_not_overlap_indirect_commands() {
@@ -275,11 +304,22 @@ mod tests {
     }
 
     #[test]
+    fn i60_batched_counts_follow_every_argument_pair_and_are_aligned() {
+        assert_eq!(BATCH_COUNTS_AT, 2048);
+        assert_eq!(BATCH_COUNT_STRIDE, 4);
+        assert_eq!(BATCH_LIMIT, 64);
+        assert_eq!(BATCH_COUNTS_AT % 4, 0);
+        assert_eq!(BATCH_COUNTS_AT + BATCH_COUNT_STRIDE * (u64::from(BATCH_LIMIT) - 1), 2300);
+        assert!(SOURCE.contains("args.Store(2048u + i * 4u, groups != 0u ? 1u : 0u)"));
+    }
+
+    #[test]
     fn baseline_count_gate_and_batched_args_shaders_compile_with_d3dcompiler() {
-        for mode in ["reference", "count-gate", "batch-args"] {
+        for mode in ["reference", "count-gate", "batch-args", "batch-count-gate"] {
             let code = match mode {
                 "count-gate" => format!("#define I56_COUNT_GATE 1\n{SOURCE}"),
                 "batch-args" => format!("#define I58_BATCH_ARGS 1\n{SOURCE}"),
+                "batch-count-gate" => format!("#define I58_BATCH_ARGS 1\n#define I60_BATCH_COUNT_GATE 1\n{SOURCE}"),
                 _ => SOURCE.to_owned(),
             };
             let mut compiled: Option<super::ID3DBlob> = None;

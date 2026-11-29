@@ -3722,6 +3722,9 @@ impl State {
         let first_word = compute_word(&m.compute, victory_shader::emit::USER_MESH_GROUP_BASE);
         let l = &list.list;
         let slices = 65_535u32.div_ceil(capacity);
+        // I6.0: GPU writes per-slice command counts into the existing
+        // batched-argument dispatch. The I5.8 baseline still passes None.
+        let batch_count_gate = crate::mesh_args::batch_count_gate_on();
         #[cfg(feature = "diagnostics")]
         let phases = {
             let potential_slices = max.saturating_mul(slices);
@@ -3764,6 +3767,13 @@ impl State {
                 for j in 0..n {
                     let slice_base = group_base + j * capacity;
                     let arg_at = u64::from(j) * crate::mesh_args::BATCH_STRIDE;
+                    let count_buffer = if batch_count_gate { Some(args) } else { None };
+                    let count_at = if batch_count_gate {
+                        crate::mesh_args::BATCH_COUNTS_AT
+                            + u64::from(j) * crate::mesh_args::BATCH_COUNT_STRIDE
+                    } else {
+                        0
+                    };
                     std::mem::swap(&mut self.compute, &mut self.graphics);
                     let bound = self.bind(list, &m.compute, true);
                     std::mem::swap(&mut self.compute, &mut self.graphics);
@@ -3776,8 +3786,8 @@ impl State {
                         list.note_op(|| self.op_text(format!("phase mesh compute {max} as compute"), false));
                     }
                     // SAFETY: each indirect record is within the shared
-                    // 2-KiB arguments buffer; compute/draw use distinct slots
-                    // that the earlier argument shader already wrote.
+                    // batched buffer. I6.0 optionally reads a disjoint count
+                    // word after all argument pairs; all are in INDIRECT_ARGUMENT.
                     unsafe {
                         if let Some(param) = out {
                             l.SetComputeRootUnorderedAccessView(param, gpu);
@@ -3785,7 +3795,7 @@ impl State {
                         if let Some((param, word)) = first_word {
                             l.SetComputeRoot32BitConstant(param, slice_base, word);
                         }
-                        l.ExecuteIndirect(&dispatch, 1, args, arg_at + crate::mesh_args::DISPATCH_AT, None, 0);
+                        l.ExecuteIndirect(&dispatch, 1, args, arg_at + crate::mesh_args::DISPATCH_AT, count_buffer, count_at);
                         l.ResourceBarrier(&[crate::host::transition(
                             buffer,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -3804,7 +3814,7 @@ impl State {
                         unsafe {
                             l.SetGraphicsRootShaderResourceView(m.records, gpu);
                             l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                            l.ExecuteIndirect(&draw, 1, args, arg_at + crate::mesh_args::DRAW_AT, None, 0);
+                            l.ExecuteIndirect(&draw, 1, args, arg_at + crate::mesh_args::DRAW_AT, count_buffer, count_at);
                         }
                         self.mesh_scissor(list, false);
                     }
