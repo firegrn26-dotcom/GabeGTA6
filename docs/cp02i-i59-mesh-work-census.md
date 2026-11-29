@@ -107,6 +107,10 @@ The launcher's first-boot script still uses the Safe renderer at 1280×720,
 MipDrop 3, optional CPU window budget of 2 GiB, memory and owner census,
 DRED page faults only and **the exact 500-MiB free physical RAM watchdog
 polled once per second**. There is no new memory cutoff or throttling.
+The unrelated historical 4-GiB *start-time* free-RAM cutoff has also been
+removed for ordinary, non-WPR tests: it must not prevent diagnostics with
+the user-requested 500-MiB runtime threshold. The WPR-only safety preflight
+is not used in these I5.9 runs.
 We do not enable `-GpuHotspots` / `-GpuMeshPhases` on this run; they would
 further perturb GPU performance. After each test, upload just its separate
 `I47-shareable-logs.zip` with an A/B name, **not** game assets or raw ETL.

@@ -567,15 +567,6 @@ if ($Run -and $WprTraceGuard) {
     }
 }
 
-# Never start an intentionally low-margin 500-MiB test if the host is already
-# under pressure. This is a start-time gate, not a guarantee against OS stalls.
-if ($Run -and -not $WprTraceGuard) {
-    $startFreeGB = [double](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory * 1KB / 1GB
-    if ($startFreeGB -lt 4) {
-        throw "I4.6 refuses a 500-MiB watchdog run with only $([math]::Round($startFreeGB, 2)) GiB free RAM at start; close background apps."
-    }
-}
-
 Write-Warning 'Experimental first boot: title PSO, root resources and GPU indirect behavior remain incomplete.'
 Write-Warning 'An unknown or untrusted game executable is NOT made safe by this diagnostic tool.'
 if ($Performance) {
