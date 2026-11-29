@@ -22,6 +22,7 @@
 # summary to the I4.3 maps; other DLL/driver heaps are not enumerated.
 # CP-02I I4.5 -WprTraceGuard is for a separate, non-admin game launch while
 # an admin terminal records WPR Heap.
+# CP-02I I5.0: five-second title-present FPS logging in all A/B modes.
 # CP-02I I4.9 -DredFaults: compare DRED page-fault-only vs historical
 # auto-breadcrumbs light mode, without changing any RAM watchdog setting.
 # CP-02I I4.6: user-requested universal 500-MiB free-RAM watchdog for every
@@ -90,6 +91,7 @@ function New-Cp02eLaunchOptions {
             VICTORY_LOG = 'info'
             VICTORY_D3D12_DRED = 'light'
             VICTORY_XMEM_TRACE = '1'
+            VICTORY_FPS_HEARTBEAT = '1'
         }
     }
     if ($DredFaults) { $options.More.VICTORY_D3D12_DRED = 'faults' }
@@ -186,7 +188,8 @@ if ($SelfTest) {
     foreach ($options in @($safeOptions, $fastOptions)) {
         if ($options.MipDrop -ne 3 -or $options.Scale -ne 0.5 -or
             $options.More.VICTORY_UNDER_WIDE -ne '0' -or $options.More.VICTORY_LAND_ECHO -ne '0' -or
-            $options.More.VICTORY_XMEM_TRACE -ne '1') {
+            $options.More.VICTORY_XMEM_TRACE -ne '1' -or
+            $options.More.VICTORY_FPS_HEARTBEAT -ne '1') {
             throw 'Performance selection must not relax the RAM guard or graphics-safety preset.'
         }
     }
@@ -337,6 +340,7 @@ $metadata = @(
     "I4.4 default process heap boundary: $([bool]$HeapBoundary)",
     "I4.5 opt-in WPR trace safety guard: $([bool]$WprTraceGuard)",
     "I4.9 DRED mode: $(if ($DredFaults) { 'faults (auto-breadcrumbs forced OFF)' } else { 'light (auto-breadcrumbs ON)' })",
+    'I5.0 title-present FPS heartbeat: enabled (5-second samples)',
     'I4.6 free-RAM watchdog limit (MiB): 500 (all bounded test modes)',
     'I4.6 free-RAM watchdog poll interval (seconds): 1',
     "GPU cache: $env:VICTORY_CACHE_DIR",

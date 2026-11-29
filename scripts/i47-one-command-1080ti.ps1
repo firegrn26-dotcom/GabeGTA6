@@ -7,6 +7,7 @@ param(
     [string]$GameExe,
     [switch]$Wpr,
     [switch]$DredFaults,
+    [switch]$Performance,
     [ValidateRange(30, 90)][int]$MaxSeconds = 90,
     [string]$LogDir = ''
 )
@@ -17,7 +18,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults) { throw 'I4.7 SelfTest must not request a game, WPR or DRED experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -27,6 +28,10 @@ if ($SelfTest) {
     }
     Write-Host 'CP-02I I4.7 PS5.1 self-test PASS (no game, WPR, UAC or IFEO changes)'
     return
+}
+
+if ($Wpr -and $Performance) {
+    throw 'I5.0 Performance A/B does not support -Wpr. Use the low-overhead non-WPR test.'
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -69,6 +74,7 @@ try {
 
     Write-Host "I4.7 bounded diagnostic: game only in this NON-ADMIN console; host $hostExe"
     Write-Host 'Free physical RAM watchdog: 500 MiB, checked every 1 second.'
+    Write-Host "I5.0 renderer mode: $(if ($Performance) { 'PERFORMANCE (opt-in, experimental)' } else { 'Safe (reference)' })" 
     Write-Host "I4.9 DRED A/B mode: $(if ($DredFaults) { 'faults-only (no auto-breadcrumbs)' } else { 'light (historical auto-breadcrumbs)' })" 
     Write-Host "Logs: $LogDir"
 
@@ -82,6 +88,7 @@ try {
     }
 
     if ($DredFaults) { $launch.DredFaults = $true }
+    if ($Performance) { $launch.Performance = $true }
 
     if ($Wpr) {
         if (-not (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {

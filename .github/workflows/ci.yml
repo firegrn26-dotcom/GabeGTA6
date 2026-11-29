@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory, diag-cp02i-vram-placement-probe, diag-cp02i-window-alias-reuse, diag-cp02i-warp-alias-readback, diag-cp02i-warp-cbv-shader, diag-cp02i-descriptor-consistency, diag-cp02i-warp-srv-uav-rebind, diag-cp02i-parallel-descriptor-lifetime, diag-cp02i-mirror-generation-lifetime, diag-cp02i-i3-budget-lifetime, diag-cp02i-i4-memory-stability, diag-cp02i-i41-covering-window-reuse, diag-cp02i-i42-window-owner-fence-census, diag-cp02i-i43-pressure-memory-map, diag-cp02i-i44-default-heap-boundary, diag-cp02i-i45-wpr-heap-stacks, diag-cp02i-i46-unified-500mib-guard, diag-cp02i-i47-one-command-wpr, diag-cp02i-i48-offline-heap-report, diag-cp02i-i49-dred-breadcrumb-ab]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory, diag-cp02i-vram-placement-probe, diag-cp02i-window-alias-reuse, diag-cp02i-warp-alias-readback, diag-cp02i-warp-cbv-shader, diag-cp02i-descriptor-consistency, diag-cp02i-warp-srv-uav-rebind, diag-cp02i-parallel-descriptor-lifetime, diag-cp02i-mirror-generation-lifetime, diag-cp02i-i3-budget-lifetime, diag-cp02i-i4-memory-stability, diag-cp02i-i41-covering-window-reuse, diag-cp02i-i42-window-owner-fence-census, diag-cp02i-i43-pressure-memory-map, diag-cp02i-i44-default-heap-boundary, diag-cp02i-i45-wpr-heap-stacks, diag-cp02i-i46-unified-500mib-guard, diag-cp02i-i47-one-command-wpr, diag-cp02i-i48-offline-heap-report, diag-cp02i-i49-dred-breadcrumb-ab, diag-cp02i-i50-performance-heartbeat]
 
 permissions:
   contents: read
@@ -582,3 +582,35 @@ jobs:
         with:
           name: GabeGTA6-I49-Windows
           path: GabeGTA6-I49-windows.zip
+
+  package-i50-gtx1080ti:
+    name: I5.0 FPS heartbeat and Safe/Performance A/B ZIP (no release)
+    needs: check
+    if: github.ref == 'refs/heads/diag-cp02i-i50-performance-heartbeat'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile I5.0 diagnostic host with FPS heartbeat
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Install DirectX Agility SDK next to host
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package performance A/B launcher and host; no game assets
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I50-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          Compress-Archive -Path "$out" -DestinationPath GabeGTA6-I50-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I50-Windows
+          path: GabeGTA6-I50-windows.zip

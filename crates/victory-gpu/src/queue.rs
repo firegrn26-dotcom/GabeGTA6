@@ -898,6 +898,56 @@ fn system_timestamp() -> u64 {
     0
 }
 
+/// Five-second title-present throughput sampling; deliberately not a GPU timer.
+/// Enabled only in diagnostics with VICTORY_FPS_HEARTBEAT=1.
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+fn title_present_fps(frames: u64, elapsed: std::time::Duration) -> f64 {
+    if elapsed.is_zero() {
+        0.0
+    } else {
+        frames as f64 / elapsed.as_secs_f64()
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn perf_heartbeat(frame: u64) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_FPS_HEARTBEAT")) {
+        return;
+    }
+
+    static WINDOW: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
+    let window = WINDOW.get_or_init(|| Mutex::new((Instant::now(), frame)));
+    let mut last = window.lock().unwrap_or_else(|e| e.into_inner());
+    let elapsed = last.0.elapsed();
+    if elapsed < Duration::from_secs(5) {
+        return;
+    }
+
+    let window_frames = frame.saturating_sub(last.1);
+    let fps = title_present_fps(window_frames, elapsed);
+    tracing::info!(
+        frame,
+        window_frames,
+        window_ms = elapsed.as_millis() as u64,
+        fps,
+        "I5 title-present FPS heartbeat (not GPU render-time)"
+    );
+    *last = (Instant::now(), frame);
+}
+
+#[cfg(test)]
+#[test]
+fn title_present_rate_zero_and_nonzero_windows() {
+    use std::time::Duration;
+    assert!(title_present_fps(1, Duration::ZERO).abs() < 1e-9);
+    assert!((title_present_fps(60, Duration::from_secs(2)) - 30.0).abs() < 1e-9);
+    assert!((title_present_fps(1, Duration::from_millis(500)) - 2.0).abs() < 1e-9);
+}
+
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -944,6 +994,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    perf_heartbeat(frame);
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
