@@ -1091,8 +1091,7 @@ jobs:
           Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
           Copy-Item -Recurse scripts, docs "$out\"
           Copy-Item README.md, LICENSE, victory.example.toml "$out\"
-          Compress-Archive -Path "$out" -DestinationPath GabeGTA6-I64-windows.zip
       - uses: actions/upload-artifact@v4
         with:
           name: GabeGTA6-I64-Windows
-          path: GabeGTA6-I64-windows.zip
+          path: GabeGTA6-I64-windows/
