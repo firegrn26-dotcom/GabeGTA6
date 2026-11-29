@@ -19,10 +19,32 @@ const TOP: usize = 6;
 const TOP_TOTAL: usize = 8;
 /// Bounded across all lists completed in the same reporting window.
 const MAX_PIPELINES: usize = 1024;
+/// I5.4: at most two extra GPU timestamps per profiled mesh slice. The rest
+/// retain the original unsplit I5.3 command interval.
+const MAX_MESH_PHASE_SLICES: u32 = 64;
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_HOTSPOTS").is_some_and(|v| v == "1"))
+}
+
+/// I5.4 is a separate opt-in atop I5.3. Without it, the recorded command
+/// sequence, timestamps and aggregate groups are exactly the I5.3 path.
+pub(super) fn mesh_phases_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_MESH_PHASES").is_some_and(|v| v == "1"))
+}
+
+/// Reserve the *entire* indirect mesh call before splitting it. Do not
+/// partially instrument a multi-slice call and charge its unmarked tail to
+/// a draw or setup stage. Rejected calls keep their original whole interval.
+pub(super) fn reserve_mesh_slices(used: &std::sync::atomic::AtomicU32, slices: u32) -> bool {
+    slices > 0
+        && used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_add(slices).filter(|&total| total <= MAX_MESH_PHASE_SLICES)
+            })
+            .is_ok()
 }
 
 /// A stable list identifier, sampled on creation (including reused lists).
@@ -82,7 +104,13 @@ fn compact(note: &str) -> String {
 /// shader contribute to one aggregate and remain separate from a mesh pass.
 fn pipeline_key(note: &str) -> String {
     let short = compact(note);
-    let kind = if note.starts_with("indirect mesh ") {
+    let kind = if note.starts_with("phase mesh args ") {
+        "phase mesh arguments"
+    } else if note.starts_with("phase mesh compute ") {
+        "phase mesh compute"
+    } else if note.starts_with("phase mesh draw ") {
+        "phase mesh draw"
+    } else if note.starts_with("indirect mesh ") {
         "indirect mesh as compute"
     } else if note.starts_with("mesh ") {
         "mesh as compute"
@@ -205,7 +233,8 @@ pub(super) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Slow, Window, compact, keep_top, pipeline_key, MAX_PIPELINES, TOP};
+    use super::{Slow, Window, compact, keep_top, pipeline_key, reserve_mesh_slices, MAX_PIPELINES, TOP};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
     fn top_intervals_are_bounded_and_sorted() {
@@ -242,6 +271,33 @@ mod tests {
         assert_eq!(w.ticks_ms, 4.25);
         assert!(!w.by_pipeline.keys().any(|key| key.contains("title data")));
         assert_eq!(pipeline_key("alias copy of 0x123 into 0x456"), "alias copy");
+    }
+
+    #[test]
+    fn mesh_phase_buckets_separate_arguments_compute_and_draw_for_one_shader() {
+        let mut w = Window::default();
+        let shader = "[mesh 792314eae4f7da77, pixel 7bdefdfde461f6e3]";
+        for (stage, ms) in [("args", 0.5), ("compute", 2.0), ("draw", 3.0)] {
+            w.add(0, ms, &format!("phase mesh {stage} 1 as compute {shader} | root address=0x123"));
+        }
+        assert_eq!(w.by_pipeline.len(), 3);
+        assert_eq!(w.by_pipeline[&format!("phase mesh arguments {shader}")].ms, 0.5);
+        assert_eq!(w.by_pipeline[&format!("phase mesh compute {shader}")].ms, 2.0);
+        assert_eq!(w.by_pipeline[&format!("phase mesh draw {shader}")].ms, 3.0);
+        assert_eq!(w.ticks_ms, 5.5);
+        assert!(!w.by_pipeline.keys().any(|key| key.contains("root address")));
+    }
+
+    #[test]
+    fn mesh_phase_budget_never_partially_reserves_large_calls() {
+        let used = AtomicU32::new(0);
+        assert!(!reserve_mesh_slices(&used, 0));
+        assert!(!reserve_mesh_slices(&used, 65));
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        assert!(reserve_mesh_slices(&used, 63));
+        assert!(!reserve_mesh_slices(&used, 2));
+        assert!(reserve_mesh_slices(&used, 1));
+        assert_eq!(used.load(Ordering::Relaxed), 64);
     }
 
     #[test]

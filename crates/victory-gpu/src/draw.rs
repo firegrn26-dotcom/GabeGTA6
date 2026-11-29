@@ -533,6 +533,32 @@ fn mesh_kept(pipeline: usize) -> bool {
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+/// I5.4: CPU-side bounds of the indirect mesh emulator. These counts are
+/// deliberately separate from GPU timestamps: `potential_slices` includes
+/// GPU-generated zero-work slices, whose real group count the CPU never sees.
+#[cfg(feature = "diagnostics")]
+static MESH_PHASE_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "diagnostics")]
+static MESH_PHASE_MAX_SLICES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn mesh_phase_line(frames: f64) {
+    if !crate::host::mesh_phases_on_for_census() {
+        return;
+    }
+    let [calls, potential_slices, profiled_calls, skipped_calls] =
+        [0, 1, 2, 3].map(|i| MESH_PHASE_CENSUS[i].swap(0, Ordering::Relaxed) as f64);
+    let max_slices = MESH_PHASE_MAX_SLICES.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        calls_per_frame = format_args!("{:.1}", calls / frames),
+        potential_slices_per_frame = format_args!("{:.1}", potential_slices / frames),
+        max_slices_per_call = max_slices,
+        profiled_calls = profiled_calls as u64,
+        unprofiled_calls = skipped_calls as u64,
+        "I5.4 indirect mesh emulator CPU bounds (slices are UPPER BOUNDS; GPU may execute zero groups)"
+    );
+}
+
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
@@ -3538,13 +3564,29 @@ impl State {
             .map(|r| r.1);
         let first_word = compute_word(&m.compute, victory_shader::emit::USER_MESH_GROUP_BASE);
         let l = &list.list;
+        #[cfg(feature = "diagnostics")]
+        let phases = {
+            let potential_slices = max.saturating_mul(65_535u32.div_ceil(capacity));
+            let phases = list.profile_mesh_slices(potential_slices);
+            if list.mesh_phase_diagnostics() {
+                MESH_PHASE_CENSUS[0].fetch_add(1, Ordering::Relaxed);
+                MESH_PHASE_CENSUS[1].fetch_add(u64::from(potential_slices), Ordering::Relaxed);
+                MESH_PHASE_MAX_SLICES.fetch_max(u64::from(potential_slices), Ordering::Relaxed);
+                MESH_PHASE_CENSUS[if phases { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+            }
+            phases
+        };
         let arguments = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         let read = D3D12_RESOURCE_STATES(arguments.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| self.op_text(format!("indirect mesh {max} as compute"), false));
+        list.note_op(|| self.op_text(if phases { format!("phase mesh args {max} as compute") } else { format!("indirect mesh {max} as compute") }, false));
         for i in 0..max {
             let record = records + at + u64::from(i) * u64::from(stride);
             for (group_base, _) in crate::mesh_args::batches(capacity, 65_535) {
+            #[cfg(feature = "diagnostics")]
+            if phases && (i > 0 || group_base > 0) {
+                list.note_op(|| self.op_text(format!("phase mesh args {max} as compute"), false));
+            }
             // SAFETY: an open list; the clamp left `bounded` readable as
             // arguments, as it is again after this.
             unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, arguments, read)]) };
@@ -3564,6 +3606,10 @@ impl State {
                 crate::mesh_args::done(list);
                 return i > 0;
             }
+            #[cfg(feature = "diagnostics")]
+            if phases {
+                list.note_op(|| self.op_text(format!("phase mesh compute {max} as compute"), false));
+            }
             // SAFETY: an open list with everything set; our buffers live as
             // long as the process and the list holds them.
             unsafe {
@@ -3581,6 +3627,10 @@ impl State {
                 )]);
             }
             let drawn = self.prepare_for(list, false, true);
+            #[cfg(feature = "diagnostics")]
+            if phases {
+                list.note_op(|| self.op_text(format!("phase mesh draw {max} as compute"), false));
+            }
             if drawn {
                 self.mesh_scissor(list, true);
                 // SAFETY: as above.

@@ -10,6 +10,7 @@ param(
     [switch]$Performance,
     [switch]$GpuSpans,
     [switch]$GpuHotspots,
+    [switch]$GpuMeshPhases,
     [ValidateRange(30, 90)][int]$MaxSeconds = 90,
     [string]$LogDir = ''
 )
@@ -20,7 +21,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -40,6 +41,9 @@ if ($GpuSpans -and ($Wpr -or $Performance -or -not $DredFaults)) {
 }
 if ($GpuHotspots -and ($Wpr -or $Performance -or -not $DredFaults -or $GpuSpans)) {
     throw 'I5.2 -GpuHotspots requires Safe + -DredFaults without -Wpr or -GpuSpans; sampled GPU timestamps perturb performance.'
+}
+if ($GpuMeshPhases -and -not $GpuHotspots) {
+    throw 'I5.4 -GpuMeshPhases requires -GpuHotspots (and the existing Safe + -DredFaults profile).'
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -85,6 +89,7 @@ try {
     Write-Host "I5.0 renderer mode: $(if ($Performance) { 'PERFORMANCE (opt-in, experimental)' } else { 'Safe (reference)' })" 
     Write-Host "I5.1 GPU timestamps: $(if ($GpuSpans) { 'ON (diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.2/I5.3 GPU command/pipeline hotspots: $(if ($GpuHotspots) { 'ON (1/16 host lists; diagnostic, not an FPS benchmark)' } else { 'off' })"
+    Write-Host "I5.4 indirect mesh phase breakdown: $(if ($GpuMeshPhases) { 'ON (bounded; extra GPU timestamps)' } else { 'off' })"
     Write-Host "I4.9 DRED A/B mode: $(if ($DredFaults) { 'faults-only (no auto-breadcrumbs)' } else { 'light (historical auto-breadcrumbs)' })" 
     Write-Host "Logs: $LogDir"
 
@@ -101,6 +106,7 @@ try {
     if ($Performance) { $launch.Performance = $true }
     if ($GpuSpans) { $launch.GpuSpans = $true }
     if ($GpuHotspots) { $launch.GpuHotspots = $true }
+    if ($GpuMeshPhases) { $launch.GpuMeshPhases = $true }
 
     if ($Wpr) {
         if (-not (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {

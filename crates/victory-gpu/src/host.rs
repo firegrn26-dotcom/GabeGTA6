@@ -1422,6 +1422,9 @@ pub(crate) struct HostList {
     /// commands too and must not be blamed on the last named shader.
     #[cfg(feature = "diagnostics")]
     hotspot_overflow: std::sync::atomic::AtomicBool,
+    /// I5.4: cap phase-resolved mesh slices to keep query pressure bounded.
+    #[cfg(feature = "diagnostics")]
+    mesh_phase_slices: std::sync::atomic::AtomicU32,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3932,6 +3935,11 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod hotspots;
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn mesh_phases_on_for_census() -> bool {
+    hotspots::mesh_phases_on()
+}
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -4345,6 +4353,8 @@ impl Host {
                 hotspot: hotspots::sample(),
                 #[cfg(feature = "diagnostics")]
                 hotspot_overflow: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "diagnostics")]
+                mesh_phase_slices: std::sync::atomic::AtomicU32::new(0),
             })
         }
     }
@@ -6482,6 +6492,23 @@ impl Host {
 }
 
 impl HostList {
+    /// I5.4 phase tracing is strictly opt-in; unsampled lists keep their
+    /// original command stream, including the single indirect mesh note.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn mesh_phase_diagnostics(&self) -> bool {
+        hotspots::mesh_phases_on()
+    }
+
+    /// Reserve an entire multi-slice mesh call or leave it unchanged. Each
+    /// reserved slice adds a compute and draw stage timestamp, plus an
+    /// argument-stage boundary before each subsequent slice.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn profile_mesh_slices(&self, slices: u32) -> bool {
+        self.hotspot.is_some()
+            && hotspots::mesh_phases_on()
+            && hotspots::reserve_mesh_slices(&self.mesh_phase_slices, slices)
+    }
+
     /// Timestamp heap, read-back buffer and number of slots. I5.2 samples
     /// only selected host lists and uses a smaller heap than serial timing.
     #[cfg(feature = "diagnostics")]
@@ -6654,6 +6681,8 @@ impl HostList {
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.hotspot_overflow.store(false, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.mesh_phase_slices.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -9430,6 +9459,8 @@ impl Meter {
             spans::line(frames);
             #[cfg(feature = "diagnostics")]
             hotspots::line();
+            #[cfg(feature = "diagnostics")]
+            crate::draw::mesh_phase_line(frames);
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);

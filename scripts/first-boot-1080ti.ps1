@@ -29,6 +29,8 @@
 # delayed readback after completion. Does not serialize submissions.
 # CP-02I I5.3: the same opt-in also sums intervals by pipeline; repeated
 # short commands can be more expensive than one peak interval.
+# CP-02I I5.4 -GpuMeshPhases: additionally splits bounded sampled indirect
+# mesh calls into argument generation, mesh compute and generated drawing.
 # CP-02I I4.9 -DredFaults: compare DRED page-fault-only vs historical
 # auto-breadcrumbs light mode, without changing any RAM watchdog setting.
 # CP-02I I4.6: user-requested universal 500-MiB free-RAM watchdog for every
@@ -43,6 +45,7 @@ param(
     [switch]$Performance,
     [switch]$GpuSpans,
     [switch]$GpuHotspots,
+    [switch]$GpuMeshPhases,
     [switch]$WindowGrid1M,
     [switch]$MemoryDiagnostics,
     [switch]$MemoryPolicy,
@@ -76,6 +79,7 @@ function New-Cp02eLaunchOptions {
         [bool]$DredFaults = $false,
         [bool]$CardSpans = $false,
         [bool]$CardHotspots = $false,
+        [bool]$MeshPhases = $false,
         [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
@@ -107,6 +111,7 @@ function New-Cp02eLaunchOptions {
     if ($DredFaults) { $options.More.VICTORY_D3D12_DRED = 'faults' }
     if ($CardSpans) { $options.More.VICTORY_CARD_SPANS = '1' }
     if ($CardHotspots) { $options.More.VICTORY_CARD_HOTSPOTS = '1' }
+    if ($MeshPhases) { $options.More.VICTORY_MESH_PHASES = '1' }
     if (-not $FastMode) { $options.Safe = $true }
     if ($BudgetMB -gt 0) {
         # Keep this in -More: the lower-level launcher resets inherited
@@ -176,10 +181,11 @@ if ($SelfTest) {
     $gpuBaseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $gpuSpansOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardSpans $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $gpuHotspotsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
+    $gpuMeshOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
-            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions)) {
+            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions)) {
         if ([math]::Abs($options.MinFreeGB - $expectedMinFreeGB) -gt 0.0000001 -or
             $options.GuardPollSeconds -ne 1) {
             throw 'CP-02I I4.6 all bounded first-boot test profiles must use exactly 500 MiB and 1-second polling.'
@@ -225,6 +231,14 @@ if ($SelfTest) {
         if ($gpuHotspotsOptions.More[$key] -ne $gpuBaseOptions.More[$key]) {
             throw "I5.2 GPU hotspots unexpectedly changed $key"
         }
+    }
+    if ($gpuMeshOptions.More.VICTORY_MESH_PHASES -ne '1' -or
+        $gpuMeshOptions.More.VICTORY_CARD_HOTSPOTS -ne '1' -or
+        $gpuMeshOptions.More.Count -ne ($gpuHotspotsOptions.More.Count + 1) -or
+        $gpuMeshOptions.MinFreeGB -ne $gpuHotspotsOptions.MinFreeGB -or
+        $gpuMeshOptions.GuardPollSeconds -ne $gpuHotspotsOptions.GuardPollSeconds -or
+        $gpuMeshOptions.MaxSeconds -ne $gpuHotspotsOptions.MaxSeconds) {
+        throw 'I5.4 mesh phases must add only one variable and preserve I5.3 safety bounds.'
     }
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
@@ -388,6 +402,7 @@ $metadata = @(
     "I5.1 GPU submission timestamps: $([bool]$GpuSpans)",
     "I5.2 sampled GPU command hotspots: $([bool]$GpuHotspots)",
     "I5.3 sampled pipeline GPU-time totals: $([bool]$GpuHotspots)",
+    "I5.4 sampled indirect mesh phases: $([bool]$GpuMeshPhases)",
     'I4.6 free-RAM watchdog limit (MiB): 500 (all bounded test modes)',
     'I4.6 free-RAM watchdog poll interval (seconds): 1',
     "GPU cache: $env:VICTORY_CACHE_DIR",
@@ -435,6 +450,9 @@ if ($Run -and $GpuSpans -and ($Performance -or $WprTraceGuard -or -not $DredFaul
 }
 if ($Run -and $GpuHotspots -and ($Performance -or $WprTraceGuard -or -not $DredFaults -or $GpuSpans)) {
     throw '-GpuHotspots requires Safe + DRED faults-only, without WPR, Performance or -GpuSpans.'
+}
+if ($Run -and $GpuMeshPhases -and -not $GpuHotspots) {
+    throw '-GpuMeshPhases requires -GpuHotspots and the existing safe I5.3 profile.'
 }
 if ($Run -and $PressureMap -and (-not $OwnerCensus -or $WindowBudgetMB -ne 2048 -or
     $Performance -or $WindowGrid1M -or $CoveringWindows -or $MemoryPolicy)) {
@@ -507,6 +525,9 @@ if ($GpuSpans) {
 if ($GpuHotspots) {
     Write-Warning 'CP-02I I5.2/I5.3 samples timestamps and grouped shader costs in 1/16 host lists, reads after GPU completion; NOT a comparable FPS benchmark.'
 }
+if ($GpuMeshPhases) {
+    Write-Warning 'CP-02I I5.4 additionally timestamps bounded mesh-emulator stages; not a performance optimization or a comparable FPS benchmark.'
+}
 if ($WprTraceGuard) {
     Write-Warning 'CP-02I I4.5 WPR: the game watchdog is 500 MiB/1 s, but the separate elevated WPR recorder still stops tracing at under 6 GiB free RAM. This is not an FPS benchmark.'
 }
@@ -523,13 +544,14 @@ if ($WprTraceGuard) { $mode += ' + I4.5 WPR capture' }
 if ($DredFaults) { $mode += ' + I4.9 DRED faults-only' } else { $mode += ' + DRED light' }
 if ($GpuSpans) { $mode += ' + I5.1 GPU submission timestamps' }
 if ($GpuHotspots) { $mode += ' + I5.3 GPU command/pipeline totals' }
+if ($GpuMeshPhases) { $mode += ' + I5.4 indirect mesh phase breakdown' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
 $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
