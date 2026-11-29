@@ -1425,6 +1425,9 @@ pub(crate) struct HostList {
     /// I5.4: cap phase-resolved mesh slices to keep query pressure bounded.
     #[cfg(feature = "diagnostics")]
     mesh_phase_slices: std::sync::atomic::AtomicU32,
+    /// I5.9: sampled GPU mesh counts, copied back only on completed lists.
+    #[cfg(feature = "diagnostics")]
+    mesh_work_readback: mesh_census::Slot,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3935,6 +3938,8 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 mod hotspots;
+#[cfg(feature = "diagnostics")]
+mod mesh_census;
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn mesh_phases_on_for_census() -> bool {
@@ -3943,6 +3948,8 @@ pub(crate) fn mesh_phases_on_for_census() -> bool {
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
+#[cfg(feature = "diagnostics")]
+mod prologue;
 mod place;
 pub(crate) mod rec;
 mod send;
@@ -4355,6 +4362,8 @@ impl Host {
                 hotspot_overflow: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 mesh_phase_slices: std::sync::atomic::AtomicU32::new(0),
+                #[cfg(feature = "diagnostics")]
+                mesh_work_readback: Mutex::new(None),
             })
         }
     }
@@ -6492,6 +6501,20 @@ impl Host {
 }
 
 impl HostList {
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn mesh_work_probe(
+        &self,
+        bounded: &ID3D12Resource,
+        at: u64,
+        stride: u32,
+        records: u32,
+        capacity: u32,
+        batched: bool,
+    ) {
+        mesh_census::cpu_bounds(records, capacity, batched);
+        mesh_census::probe(self, &self.mesh_work_readback, bounded, at, stride, records, capacity);
+    }
+
     /// I5.4 phase tracing is strictly opt-in; unsampled lists keep their
     /// original command stream, including the single indirect mesh note.
     #[cfg(feature = "diagnostics")]
@@ -6652,6 +6675,8 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.changed_something();
+        #[cfg(feature = "diagnostics")]
+        mesh_census::completed(&self.mesh_work_readback);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -9461,6 +9486,8 @@ impl Meter {
             hotspots::line();
             #[cfg(feature = "diagnostics")]
             crate::draw::mesh_phase_line(frames);
+            #[cfg(feature = "diagnostics")]
+            mesh_census::line(frames);
             crate::shadow::back_line(frames);
             #[cfg(feature = "diagnostics")]
             split_line(frames);

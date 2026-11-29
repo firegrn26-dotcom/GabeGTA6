@@ -3558,6 +3558,8 @@ impl State {
         let (Some(dispatch), Some(draw)) = (host_signature(2, 12), host_signature(0, 16)) else {
             return false;
         };
+        #[cfg(feature = "diagnostics")]
+        list.mesh_work_probe(bounded, at, stride, max, capacity, false);
         list.keep(buffer);
         // SAFETY: live buffers.
         let (gpu, records) = unsafe { (buffer.GetGPUVirtualAddress(), bounded.GetGPUVirtualAddress()) };
@@ -3706,6 +3708,8 @@ impl State {
         let (Some(dispatch), Some(draw)) = (host_signature(2, 12), host_signature(0, 16)) else {
             return false;
         };
+        #[cfg(feature = "diagnostics")]
+        list.mesh_work_probe(bounded, at, stride, max, capacity, true);
         list.keep(buffer);
         // SAFETY: live buffers.
         let (gpu, records) = unsafe { (buffer.GetGPUVirtualAddress(), bounded.GetGPUVirtualAddress()) };

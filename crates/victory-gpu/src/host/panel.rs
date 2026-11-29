@@ -756,6 +756,8 @@ impl Panel {
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
+        #[cfg(feature = "diagnostics")]
+        super::prologue::poll();
         if pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }

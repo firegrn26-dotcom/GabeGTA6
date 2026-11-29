@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory, diag-cp02i-vram-placement-probe, diag-cp02i-window-alias-reuse, diag-cp02i-warp-alias-readback, diag-cp02i-warp-cbv-shader, diag-cp02i-descriptor-consistency, diag-cp02i-warp-srv-uav-rebind, diag-cp02i-parallel-descriptor-lifetime, diag-cp02i-mirror-generation-lifetime, diag-cp02i-i3-budget-lifetime, diag-cp02i-i4-memory-stability, diag-cp02i-i41-covering-window-reuse, diag-cp02i-i42-window-owner-fence-census, diag-cp02i-i43-pressure-memory-map, diag-cp02i-i44-default-heap-boundary, diag-cp02i-i45-wpr-heap-stacks, diag-cp02i-i46-unified-500mib-guard, diag-cp02i-i47-one-command-wpr, diag-cp02i-i48-offline-heap-report, diag-cp02i-i49-dred-breadcrumb-ab, diag-cp02i-i50-performance-heartbeat, diag-cp02i-i51-gpu-spans, diag-cp02i-i52-gpu-hotspots, diag-cp02i-i53-gpu-aggregate, diag-cp02i-i54-mesh-phases, diag-cp02i-i55-mesh-phase-totals-120s, diag-cp02i-i56-zero-work-count-gate, diag-cp02i-i57-mesh-output-capacity, diag-cp02i-i58-batched-mesh-args]
+    branches: [main, a-publier, pascal-p029-p032, diag-gtx1080ti-pso, diag-mesh-draw-pso, diag-mesh-execute-readback, diag-cp02d-runtime-pipelines, diag-cp02d-graphics-bindings, diag-cp02d-indirect-mesh, diag-cp02d-indirect-warp, diag-cp02d-gpu-indirect-counts, diag-cp02d-root-binding-bounds, diag-cp02d-compute-descriptor-budget, diag-cp02d-root-abi-input-guard, diag-cp02d-warp-count-control, diag-cp02d-list-abi-array-bounds, diag-cp02e-firstboot-gtx1080ti, diag-cp02f-performance-telemetry, diag-cp02g-memory-attribution, diag-cp02h-window-grid-memory, diag-cp02i-vram-placement-probe, diag-cp02i-window-alias-reuse, diag-cp02i-warp-alias-readback, diag-cp02i-warp-cbv-shader, diag-cp02i-descriptor-consistency, diag-cp02i-warp-srv-uav-rebind, diag-cp02i-parallel-descriptor-lifetime, diag-cp02i-mirror-generation-lifetime, diag-cp02i-i3-budget-lifetime, diag-cp02i-i4-memory-stability, diag-cp02i-i41-covering-window-reuse, diag-cp02i-i42-window-owner-fence-census, diag-cp02i-i43-pressure-memory-map, diag-cp02i-i44-default-heap-boundary, diag-cp02i-i45-wpr-heap-stacks, diag-cp02i-i46-unified-500mib-guard, diag-cp02i-i47-one-command-wpr, diag-cp02i-i48-offline-heap-report, diag-cp02i-i49-dred-breadcrumb-ab, diag-cp02i-i50-performance-heartbeat, diag-cp02i-i51-gpu-spans, diag-cp02i-i52-gpu-hotspots, diag-cp02i-i53-gpu-aggregate, diag-cp02i-i54-mesh-phases, diag-cp02i-i55-mesh-phase-totals-120s, diag-cp02i-i56-zero-work-count-gate, diag-cp02i-i57-mesh-output-capacity, diag-cp02i-i58-batched-mesh-args, diag-cp02i-i59-mesh-work-census]
 
 permissions:
   contents: read
@@ -174,6 +174,11 @@ jobs:
         run: >-
           cargo test --locked -p victory-gpu --lib
           baseline_count_gate_and_batched_args_shaders_compile_with_d3dcompiler
+          -- --nocapture --test-threads=1
+      - name: CP-02I I5.9 GPU-clamped mesh groups count only nonzero slices
+        run: >-
+          cargo test --locked -p victory-gpu --all-features --lib
+          zero_groups_are_empty_and_groups_round_up_to_capacity
           -- --nocapture --test-threads=1
       - name: CP-02D root argument bounds and overflow regression
         run: >-
@@ -880,3 +885,35 @@ jobs:
         with:
           name: GabeGTA6-I58-Windows
           path: GabeGTA6-I58-windows.zip
+
+  package-i59-gtx1080ti:
+    name: I5.9 opt-in GPU mesh work census and prologue markers ZIP (no release)
+    needs: check
+    if: github.ref == 'refs/heads/diag-cp02i-i59-mesh-work-census'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile I5.9 diagnostic host (sparse completed-list GPU readback)
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Install DirectX Agility SDK next to host
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package I5.9 host, launcher and instructions; no game assets
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I59-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          Compress-Archive -Path "$out" -DestinationPath GabeGTA6-I59-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I59-Windows
+          path: GabeGTA6-I59-windows.zip
