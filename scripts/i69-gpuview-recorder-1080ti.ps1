@@ -40,7 +40,31 @@ $cmdLogPath = Join-Path $TraceDir 'I69-logcmd-output.txt'
 $staged = Join-Path $TraceDir 'private-gpuview-tools'
 $recording = $false
 
+# GPUView's NORMAL Log.cmd owns these four named ETW sessions. Do not stop a
+# pre-existing session: it may belong to WPR, PIX, or an unrelated recorder.
+$gpuViewSessions = @('NT Kernel Logger', 'CaptureState', 'SchedulingLog', 'NoCaptureState')
+function Get-ActiveGpuViewSessions {
+    $active = @()
+    foreach ($session in $gpuViewSessions) {
+        # CMD handles stderr locally; localized "logger not found" diagnostics
+        # must not turn into terminating native errors in PowerShell 5.1.
+        & cmd.exe /d /c ('logman.exe query "{0}" -ets >nul 2>&1' -f $session) | Out-Null
+        if ($LASTEXITCODE -eq 0) { $active += $session }
+    }
+    return $active
+}
+function Assert-NoExistingGpuViewSessions {
+    $active = @(Get-ActiveGpuViewSessions)
+    if ($active.Count -gt 0) {
+        throw ('GPUView ETW sessions already active: ' + ($active -join ', ') +
+            '. No trace/game started. Inspect existing loggers; never automatically stop another tool''s ETW session.')
+    }
+}
+
 try {
+    # Run this before signalling ready; a stale NT Kernel Logger would
+    # otherwise waste a full game launch and risk overwriting another trace.
+    Assert-NoExistingGpuViewSessions
     $sources = @(
         "${env:ProgramFiles(x86)}\Windows Kits\10\Windows Performance Toolkit\gpuview",
         "$env:ProgramFiles\Windows Kits\10\Windows Performance Toolkit\gpuview"
@@ -128,28 +152,46 @@ try {
 
     Push-Location -LiteralPath $staged
     try {
-        # GPUView's official Log.cmd toggles start and stop on successive calls.
-        # Normal mode retains substantially more context than reduced 'Log m'.
+        # Log.cmd's toggle is TLOG in the *same CMD environment*. Separate
+        # cmd.exe invocations never inherit its previous "set TLOG=NORMAL".
+        # Set it empty explicitly to start; use NORMAL explicitly to stop.
+        Assert-NoExistingGpuViewSessions
         'Starting GPUView Log.cmd (normal detail) ...' | Add-Content -LiteralPath $cmdLogPath
-        & cmd.exe /d /c 'call Log.cmd' 2>&1 |
+        & cmd.exe /d /c 'set "TLOG=" & call Log.cmd' 2>&1 |
             Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
-        if ($LASTEXITCODE -ne 0) { throw "GPUView Log.cmd start failed: $LASTEXITCODE" }
-        $recording = $true
+        $startCode = $LASTEXITCODE
+        $activeAfterStart = @(Get-ActiveGpuViewSessions)
+        # A failed Log.cmd can exit zero even if individual xperf commands
+        # failed. Stop partial sessions started after our clean preflight.
+        $recording = ($activeAfterStart.Count -gt 0)
+        if ($startCode -ne 0) { throw "GPUView Log.cmd start failed: $startCode" }
+        if ($activeAfterStart.Count -ne $gpuViewSessions.Count) {
+            throw ('GPUView started only ' + $activeAfterStart.Count + '/' + $gpuViewSessions.Count +
+                ' ETW sessions: ' + ($activeAfterStart -join ', ') + '. Check I69-logcmd-output.txt.')
+        }
         for ($i = 0; $i -lt ($CaptureSeconds * 2); $i++) {
             if (Test-Path -LiteralPath $stopMarker) { break }
             Start-Sleep -Milliseconds 500
         }
     } finally {
-        if ($recording) {
-            'Stopping GPUView Log.cmd and merging ETL ...' |
-                Add-Content -LiteralPath $cmdLogPath
-            & cmd.exe /d /c 'call Log.cmd' 2>&1 |
-                Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
-            $stopCode = $LASTEXITCODE
-            $recording = $false
-            if ($stopCode -ne 0) { throw "GPUView Log.cmd stop/merge failed: $stopCode" }
+        try {
+            if ($recording) {
+                'Stopping GPUView Log.cmd and merging ETL ...' |
+                    Add-Content -LiteralPath $cmdLogPath
+                & cmd.exe /d /c 'set "TLOG=NORMAL" & call Log.cmd' 2>&1 |
+                    Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
+                $stopCode = $LASTEXITCODE
+                $remaining = @(Get-ActiveGpuViewSessions)
+                if ($remaining.Count -gt 0) {
+                    throw ('GPUView stop left active ETW sessions: ' + ($remaining -join ', ') +
+                        '. Do not start another recording; inspect sessions manually.')
+                }
+                $recording = $false
+                if ($stopCode -ne 0) { throw "GPUView Log.cmd stop/merge failed: $stopCode" }
+            }
+        } finally {
+            Pop-Location
         }
-        Pop-Location
     }
 
     $merged = Join-Path $staged 'Merged.etl'
@@ -172,13 +214,17 @@ try {
     exit 1
 } finally {
     if ($recording) {
-        # This is only reached when Log.cmd start succeeded but normal stop
-        # was interrupted. Try to stop *our* capture before exiting.
+        # Only reached after a clean preflight and a start attempt that left
+        # our session(s) active. Use the STOP branch, never start again.
         try {
             Push-Location -LiteralPath $staged
-            & cmd.exe /d /c 'call Log.cmd' 2>&1 |
+            & cmd.exe /d /c 'set "TLOG=NORMAL" & call Log.cmd' 2>&1 |
                 Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
             Pop-Location
+            $remaining = @(Get-ActiveGpuViewSessions)
+            if ($remaining.Count -gt 0) {
+                Write-Warning "GPUView sessions still active: $($remaining -join ', '). Do NOT start a second trace."
+            }
         } catch { Write-Warning "Emergency GPUView stop failed: $($_.Exception.Message)" }
     }
 }

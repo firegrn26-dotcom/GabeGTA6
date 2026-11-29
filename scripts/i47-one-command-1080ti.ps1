@@ -295,7 +295,19 @@ try {
         if (Test-Path -LiteralPath $consoleLog -PathType Leaf) { $shareFiles += $consoleLog }
         if (Test-Path -LiteralPath $traceSummary -PathType Leaf) { $shareFiles += $traceSummary }
         $shareZip = Join-Path $LogDir 'I47-shareable-logs.zip'
-        Compress-Archive -LiteralPath $shareFiles -DestinationPath $shareZip -Force -ErrorAction Stop
+        # The game's stderr writer can briefly outlive its host, especially
+        # after an early exit. Retry transient file-sharing violations without
+        # deleting, changing or repackaging the private game/ETL artifacts.
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+                Compress-Archive -LiteralPath $shareFiles -DestinationPath $shareZip -Force -ErrorAction Stop
+                break
+            } catch {
+                if ($attempt -eq 5) { throw }
+                Write-Warning "Small log ZIP attempt $attempt/5 failed; retrying after file handles settle: $($_.Exception.Message)"
+                Start-Sleep -Seconds 2
+            }
+        }
         Write-Host "Small logs ZIP (safe from raw ETL/game assets): $shareZip" -ForegroundColor Green
     } catch {
         Write-Warning "Could not package small logs ZIP: $($_.Exception.Message). Original logs remain in $LogDir."

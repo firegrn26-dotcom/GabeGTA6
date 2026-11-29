@@ -26,7 +26,7 @@ executable local. Open a **NON-ADMIN** PowerShell 5.1 and run this entire comman
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $root = 'C:\Users\FireGreen\Downloads\GabeGTA6-I69-windows'
+    $root = 'C:\Users\FireGreen\Downloads\GabeGTA6-I69fix2-windows'
     $game = 'C:\Users\FireGreen\Downloads\ИСК\GTA6.Xbox.v1.0.2.1-CYBERLEEK\game_scarlett_master.exe'
     $launcher = Join-Path $root 'scripts\i69-auto-gpuview-1080ti.ps1'
     $hostExe = Join-Path $root 'target\diag\victory.exe'
@@ -84,6 +84,38 @@ requires an installed Windows Performance Toolkit (`GPUView.exe`, `Log.cmd`,
 disk preflight does not alter the game's RAM watchdog. Do not run WPR or another
 GPUView trace concurrently; if Log.cmd reports a session collision, resolve
 that session before another test.
+
+## I6.9 correction after the first trace attempts (30 November 2026)
+
+The original recorder called `Log.cmd` in two **separate** CMD processes.
+Microsoft's batch file relies on `TLOG=NORMAL` being carried into its second
+call to enter `:StopNormal`. Because that environment variable was lost, the
+recorder called its **start branch twice**; the second attempt could raise
+`Xperf: NT Kernel Logger (0xb7)` (`ERROR_ALREADY_EXISTS`) and leave ETW loggers
+running. This was our recorder bug, **not evidence of a GPU/driver fault** or
+that a third-party program was definitely recording.
+
+The corrected recorder explicitly uses `set "TLOG=" & call Log.cmd` for start
+and `set "TLOG=NORMAL" & call Log.cmd` for stop/merge, even in the emergency
+cleanup path. It checks `NT Kernel Logger`, `CaptureState`, `SchedulingLog` and
+`NoCaptureState` with read-only `logman query ... -ets` **before it tells the
+controller to launch the game**, again immediately before recording, and
+after start/stop. If any session is already active, the recorder refuses to
+start and **does not terminate it**. This deliberately avoids interrupting
+WPR, another GPUView run, or a session left by the earlier I6.9 failure.
+
+**Before any new I6.9 test after the 0xb7 error**, open an elevated PowerShell
+and inspect `& "$env:SystemRoot\System32\logman.exe" query -ets` and
+`& "$env:SystemRoot\System32\wpr.exe" -status`. If a relevant ETW session is
+still active, identify its owner and keep the previous logs before choosing a
+safe manual cleanup. Do not blindly run `xperf -stop` or `wpr -cancel`.
+
+In the last failed test, the game also exited **before** the 120-second
+watchdog, and its stderr file was briefly locked while the shareable ZIP was
+being created. The exit reason **cannot be established without the actual
+game stderr/memory logs**. The controller now retries the **same small logs
+ZIP** up to five times for transient sharing violations. The ZIP still never
+contains an ETL, game asset or another ZIP.
 
 If the recorder exits unexpectedly or a trace fails to merge, inspect
 `I69-logcmd-output.txt` and `I69-recorder-error.txt` in the private folder
