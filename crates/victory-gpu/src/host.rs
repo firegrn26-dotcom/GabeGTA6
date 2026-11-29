@@ -6545,6 +6545,7 @@ impl HostList {
             && hotspots::target_note_room(
                 self.notes.lock().unwrap_or_else(|e| e.into_inner()).len(),
                 hotspots::empty_controls_on(),
+                hotspots::null_compute_on(),
             )
     }
 
@@ -6553,6 +6554,13 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn empty_control_timestamps(&self) -> bool {
         hotspots::empty_controls_on()
+    }
+
+    /// I6.5: a minimal compute control is recorded only on sampled target
+    /// lists. Its pipeline switch and restore are measured separately.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn null_compute_controls_on(&self) -> bool {
+        hotspots::null_compute_on()
     }
 
     /// Reserve an entire multi-slice mesh call or leave it unchanged. Each

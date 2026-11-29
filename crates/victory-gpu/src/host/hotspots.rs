@@ -77,10 +77,21 @@ pub(super) fn empty_controls_on() -> bool {
     })
 }
 
+/// I6.5: opt-in one-group resource-free compute Dispatch immediately after
+/// each sampled target. Unlike the I6.4 empty timestamps, this exercises a
+/// real compute pipeline, but never reads or writes title resources.
+pub(super) fn null_compute_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        on() && target_dispatch_on() && std::env::var_os("VICTORY_GPU_NULL_COMPUTE").is_some_and(|v| v == "1")
+    })
+}
+
 /// Leave room for all markers of one target call, plus the final timestamp.
 /// Never partially bracket a Dispatch near the per-list query-heap limit.
-pub(super) fn target_note_room(notes: usize, empty_controls: bool) -> bool {
-    notes < STAMPS as usize - if empty_controls { 4 } else { 2 }
+pub(super) fn target_note_room(notes: usize, empty_controls: bool, null_compute: bool) -> bool {
+    let markers = 2 + usize::from(empty_controls) * 2 + usize::from(null_compute) * 3;
+    notes < STAMPS as usize - markers
 }
 
 /// Reserve the *entire* indirect mesh call before splitting it. Do not
@@ -119,6 +130,9 @@ struct Window {
     after_target: Total,
     empty_before: Total,
     empty_after: Total,
+    null_setup: Total,
+    null_compute: Total,
+    null_restore: Total,
 }
 
 #[derive(Clone)]
@@ -149,6 +163,9 @@ static WINDOW: Mutex<Window> = Mutex::new(Window {
     after_target: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
     empty_before: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
     empty_after: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
+    null_setup: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
+    null_compute: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
+    null_restore: Total { calls: 0, ms: 0.0, max_ms: 0.0, over_2ms: 0 },
 });
 
 const MESH_PHASE_NAMES: [&str; 3] = ["arguments", "compute", "draw"];
@@ -200,6 +217,12 @@ fn pipeline_key(note: &str) -> String {
         "I64 empty before target dispatch"
     } else if note.starts_with("I64 empty after target dispatch ") {
         "I64 empty after target dispatch"
+    } else if note.starts_with("I65 null compute setup ") {
+        "I65 null compute setup"
+    } else if note.starts_with("I65 null compute dispatch ") {
+        "I65 null compute dispatch"
+    } else if note.starts_with("I65 null compute restore ") {
+        "I65 null compute restore"
     } else if note.starts_with("mesh ") {
         "mesh as compute"
     } else if note.starts_with("dispatch ") {
@@ -260,6 +283,12 @@ impl Window {
             Some(&mut self.empty_before)
         } else if description.starts_with("I64 empty after target dispatch ") {
             Some(&mut self.empty_after)
+        } else if description.starts_with("I65 null compute setup ") {
+            Some(&mut self.null_setup)
+        } else if description.starts_with("I65 null compute dispatch ") {
+            Some(&mut self.null_compute)
+        } else if description.starts_with("I65 null compute restore ") {
+            Some(&mut self.null_restore)
         } else {
             None
         };
@@ -366,6 +395,19 @@ pub(super) fn line() {
             after_max_gpu_ms = format_args!("{:.3}", window.empty_after.max_ms),
             after_over_2ms = window.empty_after.over_2ms,
             "I6.4 empty GPU timestamp intervals around target Dispatch (zero commands between each adjacent timestamp pair)"
+        );
+    }
+    if null_compute_on() {
+        tracing::info!(
+            null_calls = window.null_compute.calls,
+            null_gpu_ms = format_args!("{:.3}", window.null_compute.ms),
+            null_max_gpu_ms = format_args!("{:.3}", window.null_compute.max_ms),
+            null_over_2ms = window.null_compute.over_2ms,
+            setup_calls = window.null_setup.calls,
+            setup_gpu_ms = format_args!("{:.3}", window.null_setup.ms),
+            restore_calls = window.null_restore.calls,
+            restore_gpu_ms = format_args!("{:.3}", window.null_restore.ms),
+            "I6.5 resource-free compute Dispatch control (PSO switch and restore measured separately)"
         );
     }
     if mesh_phases_on() {
@@ -506,10 +548,32 @@ mod tests {
 
     #[test]
     fn control_timestamp_budget_reserves_all_four_markers_and_the_closing_stamp() {
-        assert!(target_note_room(STAMPS as usize - 5, true));
-        assert!(!target_note_room(STAMPS as usize - 4, true));
-        assert!(target_note_room(STAMPS as usize - 3, false));
-        assert!(!target_note_room(STAMPS as usize - 2, false));
+        assert!(target_note_room(STAMPS as usize - 5, true, false));
+        assert!(!target_note_room(STAMPS as usize - 4, true, false));
+        assert!(target_note_room(STAMPS as usize - 3, false, false));
+        assert!(!target_note_room(STAMPS as usize - 2, false, false));
+        assert!(target_note_room(STAMPS as usize - 8, true, true));
+        assert!(!target_note_room(STAMPS as usize - 7, true, true));
+        assert!(target_note_room(STAMPS as usize - 6, false, true));
+        assert!(!target_note_room(STAMPS as usize - 5, false, true));
+    }
+
+    #[test]
+    fn real_null_compute_is_separate_from_pso_setup_and_title_dispatch() {
+        let mut w = Window::default();
+        let hash = "[compute a33242afca01d943]";
+        w.add(16, 0.0, &format!("I64 empty before target dispatch {hash}"));
+        w.add(16, 2.80, &format!("I62 target compute dispatch 1x1x1 {hash}"));
+        w.add(16, 0.05, &format!("I65 null compute setup {hash}"));
+        w.add(16, 0.008, &format!("I65 null compute dispatch {hash}"));
+        w.add(16, 0.06, &format!("I65 null compute restore {hash}"));
+        w.add(16, 0.0, &format!("I64 empty after target dispatch {hash}"));
+        w.add(16, 0.0, &format!("I62 after target compute dispatch {hash}"));
+        assert_eq!((w.target_dispatch.calls, w.target_dispatch.over_2ms), (1, 1));
+        assert_eq!((w.null_compute.calls, w.null_compute.ms), (1, 0.008));
+        assert_eq!((w.null_setup.calls, w.null_setup.ms), (1, 0.05));
+        assert_eq!((w.null_restore.calls, w.null_restore.ms), (1, 0.06));
+        assert_eq!((w.empty_before.calls, w.empty_after.calls), (1, 1));
     }
 
     #[test]

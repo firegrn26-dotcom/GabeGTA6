@@ -7,12 +7,18 @@
 
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
+#[cfg(feature = "diagnostics")]
+use std::sync::OnceLock;
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
+#[cfg(feature = "diagnostics")]
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
+#[cfg(feature = "diagnostics")]
+use windows::core::s;
 
 use super::{Shader, Translated};
 use crate::host::host;
@@ -383,6 +389,11 @@ pub(crate) struct HostPipeline {
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// I6.5: resource-free, 1-thread compute PSO with the *same* root
+    /// signature. Keeping the root signature avoids invalidating title
+    /// descriptors while temporarily switching compute pipelines.
+    #[cfg(feature = "diagnostics")]
+    i65_null_pso: OnceLock<Option<ID3D12PipelineState>>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -442,6 +453,61 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// A real Dispatch without any title resource access, used only in the
+    /// I6.5 opt-in control. Its DXBC is compiled once, and its PSO is made
+    /// once per host pipeline (using the original compatible root signature).
+    /// The GPU may still optimize this empty shader; a short interval is
+    /// evidence against fixed command overhead, not proof against preemption.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn i65_null_compute_pso(&self) -> Option<&ID3D12PipelineState> {
+        if !self.compute {
+            return None;
+        }
+        static BYTECODE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+        let bytes = BYTECODE.get_or_init(|| {
+            let source = b"[numthreads(1,1,1)] void main() {}";
+            let mut code: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            let result = unsafe {
+                D3DCompile(
+                    source.as_ptr().cast(), source.len(), s!("i65_null_compute"),
+                    None, None, s!("main"), s!("cs_5_1"), 0, 0,
+                    &mut code, Some(&mut errors),
+                )
+            };
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "I6.5 null compute shader compilation failed");
+                return None;
+            }
+            let code = code?;
+            Some(unsafe {
+                std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()).to_vec()
+            })
+        }).as_deref()?;
+        self.i65_null_pso.get_or_init(|| {
+            let host = host()?;
+            let device = &host.device;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: unsafe { std::mem::transmute_copy(&self.root) },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+                ..Default::default()
+            };
+            match unsafe { device.CreateComputePipelineState(&desc) } {
+                Ok(pso) => {
+                    crate::host::name(&pso, || "I6.5 resource-free compute control".into());
+                    Some(pso)
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "I6.5 null compute control PSO unavailable");
+                    None
+                }
+            }
+        }).as_ref()
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
@@ -709,6 +775,8 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
+                #[cfg(feature = "diagnostics")]
+                i65_null_pso: OnceLock::new(),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -774,6 +842,8 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                #[cfg(feature = "diagnostics")]
+                i65_null_pso: OnceLock::new(),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -916,6 +986,8 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
+            #[cfg(feature = "diagnostics")]
+            i65_null_pso: OnceLock::new(),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
@@ -1031,6 +1103,8 @@ fn mesh_draw(shaders: &[Arc<Shader>], g: &GraphicsState, parts: MeshDrawParts) -
         mesh: true,
         pso,
         root: parts.root,
+        #[cfg(feature = "diagnostics")]
+        i65_null_pso: OnceLock::new(),
         stages: parts.stages,
         name: format!("{shaders:?}"),
         slots: 0,

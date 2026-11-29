@@ -15,6 +15,7 @@ param(
     [string]$TargetComputeHash = '',
     [switch]$D3D12BackgroundOff,
     [switch]$GpuEmptyControls,
+    [switch]$GpuNullCompute,
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
@@ -31,7 +32,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -51,6 +52,9 @@ if ($TargetComputeHash -and (-not $GpuHotspots -or -not $DredFaults -or $Wpr -or
 }
 if ($GpuEmptyControls -and -not $TargetComputeHash) {
     throw 'I6.4 -GpuEmptyControls requires a valid -TargetComputeHash and sampled -GpuHotspots.'
+}
+if ($GpuNullCompute -and (-not $TargetComputeHash -or -not $GpuEmptyControls)) {
+    throw 'I6.5 -GpuNullCompute requires -TargetComputeHash and -GpuEmptyControls with sampled -GpuHotspots.'
 }
 if ($D3D12BackgroundOff -and ($Wpr -or $Performance -or -not $DredFaults -or -not $GpuHotspots -or $GpuSpans)) {
     throw 'I6.4 -D3D12BackgroundOff requires Safe + -DredFaults -GpuHotspots without WPR or -GpuSpans.'
@@ -138,6 +142,7 @@ try {
     Write-Host "I6.2 isolated compute Dispatch + local shader capture: $(if ($TargetComputeHash) { $TargetComputeHash + ' (local binary outside shareable ZIP)' } else { 'off' })"
     Write-Host "I6.4 D3D12 background processing: $(if ($D3D12BackgroundOff) { 'OFF requested (check host log applied=true)' } else { 'normal (reference)' })"
     Write-Host "I6.4 adjacent empty GPU timestamp controls: $(if ($GpuEmptyControls) { 'ON around sampled target Dispatch (not an FPS benchmark)' } else { 'off' })"
+    Write-Host "I6.5 resource-free compute Dispatch controls: $(if ($GpuNullCompute) { 'ON (actual PSO/Dispatch; experimental, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.6 GPU zero-group count gate: $(if ($MeshCountGate) { 'ON (experimental performance A/B)' } else { 'off (reference)' })"
     Write-Host "I5.8 batched mesh arguments: $(if ($MeshBatchArgs) { 'ON (up to 64 slices per argument dispatch)' } else { 'off (I5.7 reference)' })"
     Write-Host "I6.0 batched zero-work command counts: $(if ($MeshBatchCountGate) { 'ON (experimental; both indirect commands read GPU count)' } else { 'off (I5.8 reference)' })"
@@ -165,6 +170,7 @@ try {
     if ($TargetComputeHash) { $launch.TargetComputeHash = $TargetComputeHash.ToLowerInvariant() }
     if ($D3D12BackgroundOff) { $launch.D3D12BackgroundOff = $true }
     if ($GpuEmptyControls) { $launch.GpuEmptyControls = $true }
+    if ($GpuNullCompute) { $launch.GpuNullCompute = $true }
     if ($MeshCountGate) { $launch.MeshCountGate = $true }
     if ($MeshBatchArgs) { $launch.MeshBatchArgs = $true }
     if ($MeshBatchCountGate) { $launch.MeshBatchCountGate = $true }

@@ -2956,6 +2956,12 @@ impl State {
         let target_hash = p.stages.first().map(|stage| stage.shader.hash.as_str());
         #[cfg(feature = "diagnostics")]
         let target_sampled = target_hash.is_some_and(|hash| list.profile_target_dispatch(hash));
+        // Resolve/compile the control PSO before timestamping the game's
+        // Dispatch. This has no effect on unsampled command lists.
+        #[cfg(feature = "diagnostics")]
+        let null_compute_pso = (target_sampled && list.null_compute_controls_on())
+            .then(|| p.i65_null_compute_pso())
+            .flatten();
         #[cfg(feature = "diagnostics")]
         if !target_sampled {
             list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
@@ -3000,9 +3006,23 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         if target_sampled {
+            if let Some(control) = null_compute_pso {
+                // The first marker closes the actual game's Dispatch. A
+                // resource-free compute call follows using a PSO that shares
+                // the title's root signature. Timestamp the PSO switch,
+                // control Dispatch, and restoration independently.
+                list.note_op(|| format!("I65 null compute setup [compute {}]", target_hash.unwrap_or("")));
+                list.bind_pipeline("I6.5 resource-free compute control", control, &p.root);
+                unsafe { list.list.SetPipelineState(control) };
+                list.note_op(|| format!("I65 null compute dispatch [compute {}]", target_hash.unwrap_or("")));
+                unsafe { list.list.Dispatch(1, 1, 1) };
+                list.note_op(|| format!("I65 null compute restore [compute {}]", target_hash.unwrap_or("")));
+                unsafe { list.list.SetPipelineState(&p.pso) };
+            }
             if list.empty_control_timestamps() {
-                // Immediately after Dispatch, another pair of timestamp
-                // markers has zero GPU commands between them.
+                // After a possible control PSO restore, this timestamp is
+                // followed immediately by the closing target marker. No
+                // GPU command sits between those two timestamps.
                 list.note_op(|| format!("I64 empty after target dispatch [compute {}]", target_hash.unwrap_or("")));
             }
             list.note_op(|| format!("I62 after target compute dispatch [compute {}]", target_hash.unwrap_or("")));
