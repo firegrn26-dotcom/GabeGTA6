@@ -1,0 +1,165 @@
+# CP-02I I6.9: elevated GPUView ETW recorder ONLY. The title must never run
+# in this process. The normal-user controller owns the 500-MiB/1-s watchdog.
+# GPUView's Log.cmd is staged in a per-run private folder to avoid overwriting
+# any ETL files in the user's Windows Performance Toolkit installation.
+param(
+    [switch]$SelfTest,
+    [string]$TraceDir = '',
+    [ValidateRange(0, 100)][int]$DelaySeconds = 50,
+    [ValidateRange(10, 50)][int]$CaptureSeconds = 35
+)
+$ErrorActionPreference = 'Stop'
+
+if ($SelfTest) {
+    if ($TraceDir -or $DelaySeconds -ne 50 -or $CaptureSeconds -ne 35) {
+        throw 'I6.9 recorder SelfTest does not accept live trace parameters.'
+    }
+    $tokens = $null
+    $errors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -ne 0) { throw "I6.9 recorder syntax: $($errors | Out-String)" }
+    Write-Host 'I6.9 GPUView recorder self-test PASS (no UAC, ETW, game or filesystem writes)'
+    return
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'I6.9 GPUView recorder needs Administrator. The GAME must remain NON-ADMIN.'
+}
+if (-not $TraceDir -or -not (Test-Path -LiteralPath $TraceDir -PathType Container)) {
+    throw 'I6.9 recorder requires the existing per-run trace directory.'
+}
+$TraceDir = (Resolve-Path -LiteralPath $TraceDir).Path
+$readyMarker = Join-Path $TraceDir 'I69-recorder-ready.txt'
+$errorMarker = Join-Path $TraceDir 'I69-recorder-error.txt'
+$startMarker = Join-Path $TraceDir 'I69-game-start.txt'
+$stopMarker = Join-Path $TraceDir 'I69-game-finished.txt'
+$summaryPath = Join-Path $TraceDir 'I69-trace-summary.txt'
+$cmdLogPath = Join-Path $TraceDir 'I69-logcmd-output.txt'
+$staged = Join-Path $TraceDir 'private-gpuview-tools'
+$recording = $false
+
+try {
+    $sources = @(
+        "${env:ProgramFiles(x86)}\Windows Kits\10\Windows Performance Toolkit\gpuview",
+        "$env:ProgramFiles\Windows Kits\10\Windows Performance Toolkit\gpuview"
+    )
+    $source = $null
+    foreach ($candidate in $sources) {
+        if (Test-Path -LiteralPath (Join-Path $candidate 'Log.cmd') -PathType Leaf) {
+            $source = $candidate
+            break
+        }
+    }
+    if (-not $source) { throw 'Installed GPUView Log.cmd not found. Install Windows Performance Toolkit.' }
+    if (-not (Get-Command xperf.exe -ErrorAction SilentlyContinue) -and
+        -not (Test-Path -LiteralPath (Join-Path (Split-Path $source -Parent) 'xperf.exe') -PathType Leaf)) {
+        throw 'xperf.exe not found in PATH or Windows Performance Toolkit.'
+    }
+    # Log.cmd invokes Xperf by name; ADK does not always add WPT to PATH.
+    $env:PATH = (Split-Path -Path $source -Parent) + ';' + $env:PATH
+
+    $volume = [IO.Path]::GetPathRoot($TraceDir)
+    $driveName = $volume.Substring(0, 1)
+    $drive = Get-PSDrive -Name $driveName -ErrorAction Stop
+    if ($drive.Free -lt (8GB)) {
+        throw "GPUView requires at least 8 GiB free DISK space before capture on $volume."
+    }
+
+    if (Test-Path -LiteralPath $staged) { throw "Refusing to reuse GPUView staging folder: $staged" }
+    New-Item -ItemType Directory -Path $staged -ErrorAction Stop | Out-Null
+    # Preserve every helper and plugin expected by the installed Log.cmd.
+    Get-ChildItem -LiteralPath $source -Force -ErrorAction Stop |
+        Copy-Item -Destination $staged -Recurse -Force -ErrorAction Stop
+    $logCmd = Join-Path $staged 'Log.cmd'
+    if (-not (Test-Path -LiteralPath $logCmd -PathType Leaf)) {
+        throw 'GPUView Log.cmd did not copy into the private staging directory.'
+    }
+
+    @(
+        'I6.9 elevated GPUView recorder READY',
+        "GPUView source: $source",
+        "Private ETL directory: $staged",
+        "Delay after game-start marker: $DelaySeconds s",
+        "Max trace length: $CaptureSeconds s",
+        'This process never launches or modifies the game.'
+    ) | Set-Content -LiteralPath $readyMarker -Encoding UTF8
+
+    $seenStart = $false
+    for ($i = 0; $i -lt 240; $i++) {
+        if (Test-Path -LiteralPath $stopMarker) { break }
+        if (Test-Path -LiteralPath $startMarker) { $seenStart = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $seenStart) {
+        'Game did not start; no GPUView trace recorded.' | Set-Content -LiteralPath $summaryPath
+        return
+    }
+
+    for ($i = 0; $i -lt $DelaySeconds; $i++) {
+        if (Test-Path -LiteralPath $stopMarker) { break }
+        Start-Sleep -Seconds 1
+    }
+    if (Test-Path -LiteralPath $stopMarker) {
+        'Game finished before scheduled capture; no GPUView trace recorded.' |
+            Set-Content -LiteralPath $summaryPath
+        return
+    }
+
+    Push-Location -LiteralPath $staged
+    try {
+        # GPUView's official Log.cmd toggles start and stop on successive calls.
+        # Normal mode retains substantially more context than reduced 'Log m'.
+        'Starting GPUView Log.cmd (normal detail) ...' | Add-Content -LiteralPath $cmdLogPath
+        & cmd.exe /d /c 'call Log.cmd' 2>&1 |
+            Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
+        if ($LASTEXITCODE -ne 0) { throw "GPUView Log.cmd start failed: $LASTEXITCODE" }
+        $recording = $true
+        for ($i = 0; $i -lt ($CaptureSeconds * 2); $i++) {
+            if (Test-Path -LiteralPath $stopMarker) { break }
+            Start-Sleep -Milliseconds 500
+        }
+    } finally {
+        if ($recording) {
+            'Stopping GPUView Log.cmd and merging ETL ...' |
+                Add-Content -LiteralPath $cmdLogPath
+            & cmd.exe /d /c 'call Log.cmd' 2>&1 |
+                Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
+            $stopCode = $LASTEXITCODE
+            $recording = $false
+            if ($stopCode -ne 0) { throw "GPUView Log.cmd stop/merge failed: $stopCode" }
+        }
+        Pop-Location
+    }
+
+    $merged = Join-Path $staged 'Merged.etl'
+    if (-not (Test-Path -LiteralPath $merged -PathType Leaf)) {
+        throw "Log.cmd exited, but Merged.etl not found in $staged. Inspect $cmdLogPath."
+    }
+    $size = (Get-Item -LiteralPath $merged).Length
+    if ($size -le 0) { throw 'GPUView created an empty Merged.etl.' }
+    @(
+        'I6.9 GPUView ETW recording COMPLETE',
+        "Trace: $merged",
+        "Bytes: $size",
+        "Capture duration requested: $CaptureSeconds s",
+        'ETL is PRIVATE. Do not upload it or the staged folder.',
+        'Capture is diagnostic, not a comparable FPS benchmark.'
+    ) | Set-Content -LiteralPath $summaryPath -Encoding UTF8
+} catch {
+    $_.Exception.Message | Set-Content -LiteralPath $errorMarker -Encoding UTF8
+    Write-Error $_
+    exit 1
+} finally {
+    if ($recording) {
+        # This is only reached when Log.cmd start succeeded but normal stop
+        # was interrupted. Try to stop *our* capture before exiting.
+        try {
+            Push-Location -LiteralPath $staged
+            & cmd.exe /d /c 'call Log.cmd' 2>&1 |
+                Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
+            Pop-Location
+        } catch { Write-Warning "Emergency GPUView stop failed: $($_.Exception.Message)" }
+    }
+}
