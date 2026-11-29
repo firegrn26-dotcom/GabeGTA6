@@ -1,6 +1,7 @@
 //! Survey shader containers: bitcode, console additions and native code.
 
 pub(crate) mod scan;
+pub(crate) mod probe;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

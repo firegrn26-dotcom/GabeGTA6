@@ -104,6 +104,12 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// Inspect one locally captured console shader without printing bytecode,
+    /// instruction operands, private paths, or host DXIL.
+    ShaderProbe {
+        /// Full path to the private .cdxil file saved by I6.2.
+        file: PathBuf,
+    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     ///
@@ -252,6 +258,7 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        Command::ShaderProbe { file } => shader::probe::run(&file),
         Command::Translate {
             paths,
             validate,
