@@ -7679,22 +7679,22 @@ impl HostList {
         }
         let barrier = transition(
             scratch,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            crate::indirect::scratch_read_state(),
             D3D12_RESOURCE_STATE_COMMON,
         );
-        // SAFETY: an open list and a live buffer this recording left in
-        // `INDIRECT_ARGUMENT`.
+        // SAFETY: an open list and a live buffer this recording left in its
+        // tracked indirect read state (optionally including non-pixel SRV).
         unsafe { self.list.ResourceBarrier(&[barrier]) };
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this
-    /// point of the recording: indirect arguments if a clamp in this
+    /// point of the recording: the indirect read state if a clamp in this
     /// recording left it so ([`HostList::indirect_readable`]), otherwise
     /// common: the state a buffer is made in, and the one a recording
     /// leaves it in when it closes or replaces it ([`HostList::indirect_common`]).
     pub(crate) fn indirect_state(&self, scratch: &ID3D12Resource) -> D3D12_RESOURCE_STATES {
         if self.deferred().indirect_readable == scratch.as_raw() as usize {
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+            crate::indirect::scratch_read_state()
         } else {
             D3D12_RESOURCE_STATE_COMMON
         }

@@ -3806,6 +3806,7 @@ impl State {
         let read = D3D12_RESOURCE_STATES(arguments.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(if phases { format!("phase batched mesh args {max} as compute") } else { format!("indirect batched mesh {max} as compute") }, false));
+        let shared_read = crate::indirect::combined_read_on();
 
         for i in 0..max {
             let record = records + at + u64::from(i) * u64::from(stride);
@@ -3816,13 +3817,21 @@ impl State {
                 if phases && (i > 0 || first_slice > 0) {
                     list.note_op(|| self.op_text(format!("phase batched mesh args {max} as compute"), false));
                 }
-                // SAFETY: the clamp leaves the argument record in the
-                // INDIRECT_ARGUMENT state; its one shader read serves the
-                // entire batch, then the original state is restored.
-                unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, arguments, read)]) };
+                // The clamp leaves the record as INDIRECT_ARGUMENT by default;
+                // it gains NON_PIXEL_SHADER_RESOURCE for the argument shader.
+                // I6.6 can leave both read bits set throughout the batch.
+                if !shared_read {
+                    unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, arguments, read)]) };
+                }
                 let args = crate::mesh_args::write_batch(list, record, m.max_primitives, capacity, group_base, n);
-                // SAFETY: as above.
-                unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, read, arguments)]) };
+                // I6.6: with a combined INDIRECT_ARGUMENT | NON_PIXEL_SRV
+                // state, both the argument shader and ExecuteIndirect can
+                // read this buffer without a transition in either direction.
+                // The clamp and list-close barriers still order writes.
+                if !shared_read {
+                    // SAFETY: as above.
+                    unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, read, arguments)]) };
+                }
                 #[cfg(feature = "diagnostics")]
                 command_census.arguments_attempted();
                 self.host_pipeline = 0;

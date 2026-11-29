@@ -16,6 +16,8 @@
 //! windows) follow each other with nothing between them. Before, each
 //! execution was followed by a move of the scratch buffer back to the
 //! common state, which drivers may treat as a full wait.
+//! I6.6 optionally retains the additional non-pixel shader *read* flag so
+//! the batched mesh argument generator does not need to toggle the state.
 //!
 //! The executions of one record without a count buffer (all the title's)
 //! are clamped in batches ([`batch`], `VICTORY_INDIRECT_BATCH`): the rest of
@@ -39,6 +41,35 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host, transition};
+
+/// I6.6: the scratch buffer written by the clamp is subsequently consumed
+/// both by ExecuteIndirect and by the mesh-argument generator as a root SRV.
+/// D3D12 permits multiple simultaneous *read-only* states for buffers. The
+/// opt-in keeps both bits set, removing the two repeated state transitions
+/// around every mesh argument batch. This never combines a write state.
+pub(crate) fn combined_read_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = crate::mesh_args::batch_args_on()
+            && std::env::var_os("VICTORY_MESH_ARGS_SHARED_READ").is_some_and(|v| v == "1");
+        if enabled {
+            tracing::info!("I6.6 shared indirect/SRV read state applied=true; batched mesh scratch barriers eliminated");
+        }
+        enabled
+    })
+}
+
+fn scratch_read_state_for(combined: bool) -> D3D12_RESOURCE_STATES {
+    let mut flags = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0;
+    if combined {
+        flags |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0;
+    }
+    D3D12_RESOURCE_STATES(flags)
+}
+
+pub(crate) fn scratch_read_state() -> D3D12_RESOURCE_STATES {
+    scratch_read_state_for(combined_read_on())
+}
 
 pub(crate) mod batch;
 
@@ -433,8 +464,8 @@ pub(crate) fn bound_ahead(
 }
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
-/// the list left it in; afterwards the list knows it is readable as
-/// indirect arguments.
+/// the list left it in; afterwards the list knows it is readable for indirect
+/// arguments (and optionally for non-pixel shader reads).
 #[allow(clippy::too_many_arguments)]
 fn clamp_into(
     list: &HostList,
@@ -455,9 +486,9 @@ fn clamp_into(
 }
 
 /// Records the clamp into `dst`, which is in state `before` (common, or
-/// indirect arguments after an earlier clamp into it), and leaves `dst` in
-/// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
-/// their draws ([`bound_ahead`]). False, with nothing recorded, if the
+/// an earlier clamp's read-only state), and leaves `dst` in `INDIRECT_ARGUMENT`
+/// (or I6.6's combined read-only state). `ahead`: the records are a window
+/// clamped ahead of their draws ([`bound_ahead`]). False if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
@@ -517,8 +548,8 @@ fn record_clamp_as(
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
-    // transitions `before -> UNORDERED_ACCESS -> INDIRECT_ARGUMENT`. Moving
-    // it out of `INDIRECT_ARGUMENT` orders this clamp's writes after every
+    // transitions `before -> UNORDERED_ACCESS -> scratch_read_state()`. Moving
+    // it out of the previous read state orders this clamp's writes after every
     // earlier execution's reads of the scratch buffer; nothing else writes it.
     // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
     // waits for every earlier shader write out (the state changes stay).
@@ -537,7 +568,7 @@ fn record_clamp_as(
         transition(
             dst,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            scratch_read_state(),
         ),
     ];
     let skip = usize::from(!waits);
@@ -644,6 +675,19 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
+
+    #[test]
+    fn i66_combined_scratch_state_is_read_only_and_contains_both_consumers() {
+        let baseline = scratch_read_state_for(false);
+        let combined = scratch_read_state_for(true);
+        assert_eq!(baseline, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        assert_eq!(
+            combined.0,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+        );
+        assert_eq!(combined.0 & D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0, 0);
+    }
 
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"
@@ -2816,7 +2860,7 @@ void main() {
             (count_ptr as *mut u32).write_volatile(2);
         }
 
-        let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        let args = super::scratch_read_state();
         // First two calls fit inside the initial 64 KiB scratch buffer and
         // must reuse the exact same `ID3D12Resource`, which stays readable
         // as arguments between them.
@@ -3226,7 +3270,7 @@ void main() {
             for (groups, src) in windows.iter().zip(&sources) {
                 let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
                 let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
-                assert_eq!(list.indirect_state(&scratch), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                assert_eq!(list.indirect_state(&scratch), super::scratch_read_state());
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
