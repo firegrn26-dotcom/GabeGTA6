@@ -47,6 +47,7 @@ param(
     [switch]$GpuHotspots,
     [switch]$GpuMeshPhases,
     [switch]$MeshCountGate,
+    [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
     [switch]$WindowGrid1M,
     [switch]$MemoryDiagnostics,
     [switch]$MemoryPolicy,
@@ -82,6 +83,7 @@ function New-Cp02eLaunchOptions {
         [bool]$CardHotspots = $false,
         [bool]$MeshPhases = $false,
         [bool]$CountGate = $false,
+        [int]$MeshOutputMB = 64,
         [int]$BudgetMB = 0,
         [string]$TargetExe,
         [int]$Seconds,
@@ -115,6 +117,7 @@ function New-Cp02eLaunchOptions {
     if ($CardHotspots) { $options.More.VICTORY_CARD_HOTSPOTS = '1' }
     if ($MeshPhases) { $options.More.VICTORY_MESH_PHASES = '1' }
     if ($CountGate) { $options.More.VICTORY_MESH_COUNT_GATE = '1' }
+    if ($MeshOutputMB -ne 64) { $options.More.VICTORY_MESH_OUT_MB = [string]$MeshOutputMB }
     if (-not $FastMode) { $options.Safe = $true }
     if ($BudgetMB -gt 0) {
         # Keep this in -More: the lower-level launcher resets inherited
@@ -187,10 +190,11 @@ if ($SelfTest) {
     $gpuMeshOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $longMeshOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $gateOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CountGate $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $meshOutputOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -MeshOutputMB 256 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
-            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions)) {
+            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions)) {
         if ([math]::Abs($options.MinFreeGB - $expectedMinFreeGB) -gt 0.0000001 -or
             $options.GuardPollSeconds -ne 1) {
             throw 'CP-02I I4.6 all bounded first-boot test profiles must use exactly 500 MiB and 1-second polling.'
@@ -263,6 +267,18 @@ if ($SelfTest) {
         $gateOptions.More.Count -ne ($gpuBaseOptions.More.Count + 1) -or
         $gateOptions.More.VICTORY_WINDOW_BUDGET_MB -ne '2048') {
         throw 'I5.6 performance A/B must enable only the GPU count gate and retain the 500-MiB / 1-second RAM guard.'
+    }
+    if ($meshOutputOptions.MaxSeconds -ne 120 -or $meshOutputOptions.MinFreeGB -ne $expectedMinFreeGB -or
+        $meshOutputOptions.GuardPollSeconds -ne 1 -or -not $meshOutputOptions.ContainsKey('Safe') -or
+        $meshOutputOptions.More.VICTORY_MESH_OUT_MB -ne '256' -or
+        $meshOutputOptions.More.ContainsKey('VICTORY_MESH_COUNT_GATE') -or
+        $meshOutputOptions.More.ContainsKey('VICTORY_CARD_HOTSPOTS') -or
+        $meshOutputOptions.More.ContainsKey('VICTORY_MESH_PHASES') -or
+        $gpuBaseOptions.More.ContainsKey('VICTORY_MESH_OUT_MB') -or
+        $meshOutputOptions.More.VICTORY_D3D12_DRED -ne 'faults' -or
+        $meshOutputOptions.More.Count -ne ($gpuBaseOptions.More.Count + 1) -or
+        $meshOutputOptions.More.VICTORY_WINDOW_BUDGET_MB -ne '2048') {
+        throw 'I5.7 mesh-output capacity A/B must differ by only one variable and preserve the 500-MiB / 1-second RAM guard.'
     }
     if (-not $safeOptions.ContainsKey('Safe') -or $fastOptions.ContainsKey('Safe')) {
         throw 'Performance selection must leave Safe enabled by default and disable it only opt-in.'
@@ -428,6 +444,7 @@ $metadata = @(
     "I5.3 sampled pipeline GPU-time totals: $([bool]$GpuHotspots)",
     "I5.4 sampled indirect mesh phases: $([bool]$GpuMeshPhases)",
     "I5.6 GPU zero-work count gate: $([bool]$MeshCountGate)",
+    "I5.7 mesh-output buffer (MiB): $MeshOutputMB",
     'I4.6 free-RAM watchdog limit (MiB): 500',
     'I4.6 free-RAM watchdog poll interval (seconds): 1',
     "GPU cache: $env:VICTORY_CACHE_DIR",
@@ -567,6 +584,9 @@ Write-Warning 'CP-02I I4.6: bounded test stops below 500 MiB free physical RAM, 
 if ($MeshCountGate) {
     Write-Warning 'CP-02I I5.6: GPU zero-work indirect count gate enabled for A/B performance measurement. This changes ExecuteIndirect command counts; rendering correctness is not yet proven on GTX 1080 Ti.'
 }
+if ($MeshOutputMB -ne 64) {
+    Write-Warning "CP-02I I5.7: mesh output buffer increased from the 64-MiB reference to $MeshOutputMB MiB. May change VRAM use; measured performance and graphical correctness remain unproven."
+}
 $mode = if ($WindowGrid1M) { 'Performance + CP-02H 1-MiB sized windows' } elseif ($Performance) { 'Performance (thin lists, renderer ports 1/2)' } else { 'Safe' }
 if ($WindowBudgetMB -gt 0) { $mode += " + I3 CPU window budget $WindowBudgetMB MiB" }
 if ($MemoryDiagnostics -or $MemoryPolicy -or $OwnerCensus -or $PressureMap) { $mode += ' + I4 memory census' }
@@ -581,13 +601,14 @@ if ($GpuSpans) { $mode += ' + I5.1 GPU submission timestamps' }
 if ($GpuHotspots) { $mode += ' + I5.3 GPU command/pipeline totals' }
 if ($GpuMeshPhases) { $mode += ' + I5.4 indirect mesh phase breakdown' }
 if ($MeshCountGate) { $mode += ' + I5.6 GPU zero-work count gate' }
+if ($MeshOutputMB -ne 64) { $mode += " + I5.7 mesh output $MeshOutputMB MiB" }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
 Write-Host 'When the user-selection screen appears, use Enter in the game window.'
 $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$WindowGrid1M) `
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -CountGate ([bool]$MeshCountGate) `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -CountGate ([bool]$MeshCountGate) -MeshOutputMB $MeshOutputMB `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
