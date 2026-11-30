@@ -13875,7 +13875,7 @@ mod tests {
             0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
             S_ENDPGM,
         ]);
-        assert!(!super::i83_lds_lane_private(&shared));
+        assert!(!super::i83_lds_lane_private(&shared), "uniform LDS address was accepted: {shared:#?}");
 
         // A second LDS access derives its address from the first LDS read.
         // That dependency cannot be proven independent across half-waves.
