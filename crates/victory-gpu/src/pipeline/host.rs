@@ -450,6 +450,101 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// I7.7 only investigates the three compute PSOs that failed on the GTX
+/// 1080 Ti in both the I7.5 and I7.6 prologue captures. Never retry arbitrary
+/// game shaders merely because the D3D12 driver refused their PSO.
+#[cfg(any(feature = "diagnostics", test))]
+fn i77_target_compute(hash: &str) -> bool {
+    matches!(
+        hash,
+        "02384a60fda6f2d0" | "369cbe906ea72764" | "2da4beb386509b77"
+    )
+}
+
+/// Inspect an already-refused compute PSO. An optional second attempt uses
+/// the *same* root signature and code, signed by the standard DXIL validator;
+/// no shader rewriting or root-binding changes are made. Failure leaves the
+/// original path intact. Shader bytes never leave process memory.
+#[cfg(feature = "diagnostics")]
+fn i77_inspect_compute(
+    host: &crate::host::Host,
+    shader: &Shader,
+    root: &ID3D12RootSignature,
+    root_bytes: usize,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: usize,
+    original: &windows::core::Error,
+) -> Option<ID3D12PipelineState> {
+    if !crate::switch::on("VICTORY_I77_PSO_INSPECT") || !i77_target_compute(&shader.hash) {
+        return None;
+    }
+    let translated = shader.translated()?;
+    let dxil = &translated.host.dxil;
+    let header = victory_shader::Container::parse(dxil)
+        .ok()
+        .and_then(|c| c.part(victory_shader::FourCC::DXIL))
+        .and_then(|p| victory_shader::DxilProgram::parse(p.data).ok())
+        .map(|p| format!("{:?} {}.{} DXIL {}", p.kind, p.shader_model.0, p.shader_model.1, p.dxil_version))
+        .unwrap_or_else(|| "unreadable DXIL container".to_owned());
+    let root_dwords: u32 = params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            _ => 2,
+        })
+        .sum();
+    tracing::warn!(
+        shader = %shader.hash,
+        error = %original,
+        header,
+        dxil_bytes = dxil.len(),
+        root_bytes,
+        root_parameters = params.len(),
+        root_dwords,
+        samplers,
+        user_data_dwords = translated.host.user_data_dwords(),
+        root_cbvs = ?translated.host.root_cbvs,
+        root_srvs = ?translated.host.root_srvs,
+        root_uavs = ?translated.host.root_uavs,
+        "I7.7 refused compute PSO: bounded structural diagnosis"
+    );
+    // Capture messages while the failure is still the newest D3D12 call.
+    host.log_messages();
+    let mut signed = dxil.clone();
+    let validator = victory_shader::emit::validator::Validator::default_path();
+    let result = victory_shader::emit::validator::Validator::load(validator.as_deref())
+        .and_then(|mut v| v.validate(&mut signed));
+    match &result {
+        Ok(()) => tracing::warn!(shader = %shader.hash, "I7.7 DXIL validator accepted rejected compute shader"),
+        Err(e) => tracing::warn!(shader = %shader.hash, error = %e, "I7.7 DXIL validator refused or unavailable"),
+    }
+    if result.is_err() || !crate::switch::on("VICTORY_I77_VALIDATED_PSO_RETRY") {
+        return None;
+    }
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: signed.as_ptr().cast(),
+            BytecodeLength: signed.len(),
+        },
+        ..Default::default()
+    };
+    // SAFETY: the root signature and signed bytes outlive this synchronous
+    // PSO creation call. This opt-in is restricted to the three known hashes.
+    match unsafe { host.device.CreateComputePipelineState(&desc) } {
+        Ok(pso) => {
+            tracing::warn!(shader = %shader.hash, "I7.7 validated DXIL PSO retry succeeded (visual correctness unproven)");
+            Some(pso)
+        }
+        Err(e) => {
+            tracing::warn!(shader = %shader.hash, error = %e, "I7.7 validated DXIL PSO retry also refused");
+            host.log_messages();
+            None
+        }
+    }
+}
+
 impl HostPipeline {
     /// A real Dispatch without any title resource access, used only in the
     /// I6.5 opt-in control. Its DXBC is compiled once, and its PSO is made
@@ -762,6 +857,25 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(pso) = i77_inspect_compute(
+                        host, stages[0].0, &root, root_blob.len(), &params, samplers.len(), &e,
+                    ) {
+                        return Some(HostPipeline {
+                            compute: true,
+                            mesh: false,
+                            pso,
+                            root,
+                            i65_null_pso: OnceLock::new(),
+                            stages: bound,
+                            name: format!("{shaders:?}"),
+                            slots: 0,
+                            inputs: Vec::new(),
+                            rects: false,
+                            state: String::new(),
+                            mesh_compute: None,
+                        });
+                    }
                     host.log_messages();
                     return None;
                 }
@@ -1388,6 +1502,15 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn i77_pso_retry_never_targets_unrelated_compute_shaders() {
+        for hash in ["02384a60fda6f2d0", "369cbe906ea72764", "2da4beb386509b77"] {
+            assert!(i77_target_compute(hash));
+        }
+        assert!(!i77_target_compute("a33242afca01d943"));
+        assert!(!i77_target_compute(""));
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
