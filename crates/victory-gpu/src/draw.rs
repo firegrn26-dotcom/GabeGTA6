@@ -96,19 +96,56 @@ impl TableGroup {
         Some(&self.entries[self.by_descriptor[i].1])
     }
 
-    fn needs_snapshot(&self, heap: &crate::descriptor::Heap, host_count: u32, table: u64) -> bool {
+    fn needs_snapshot(
+        &self,
+        heap: &crate::descriptor::Heap,
+        host_count: u32,
+        table: u64,
+        indexed_max: Option<u32>,
+    ) -> bool {
         let index_at = |dword: u32| {
             table
                 .checked_add(u64::from(dword) * 4)
                 .and_then(|end| heap.index(end))
         };
-        match index_at(self.max_dword) {
+        let static_high = match index_at(self.max_dword) {
             Some(i) => i >= host_count,
             None => self
                 .entries
                 .iter()
                 .any(|u| index_at(u.table_offset_dwords).is_some_and(|i| i >= host_count)),
-        }
+        };
+        // I8.7: a shader can select additional descriptors using a root
+        // constant. They are NOT necessarily among `entries`, so only
+        // checking max_dword leaves an out-of-range table unsnapshotted.
+        // With the I8.6 sparse physical heap that can point the shader at
+        // an unmaterialised view (or an old table entry).
+        static_high
+            || indexed_max.is_some_and(|offset| {
+                indexed_crosses_snapshot_floor(heap.index(table), offset, host_count)
+            })
+    }
+}
+
+/// A root-constant-selected descriptor extends a title table beyond the
+/// stable in-place region. Overflow/unknown source addresses need the safe
+/// snapshot path, whose existing bounds checks can reject the table.
+fn indexed_crosses_snapshot_floor(first: Option<u32>, offset: u32, floor: u32) -> bool {
+    first.and_then(|first| first.checked_add(offset)).is_none_or(|last| last >= floor)
+}
+
+#[cfg(test)]
+mod i87_indexed_table_tests {
+    use super::indexed_crosses_snapshot_floor;
+
+    #[test]
+    fn root_selected_view_crossing_pascal_snapshot_boundary() {
+        assert!(!indexed_crosses_snapshot_floor(Some(499_998), 1, 500_000));
+        assert!(indexed_crosses_snapshot_floor(Some(499_998), 2, 500_000));
+        assert!(indexed_crosses_snapshot_floor(Some(450_000), 50_000, 500_000));
+        assert!(!indexed_crosses_snapshot_floor(Some(450_000), 49_999, 500_000));
+        assert!(indexed_crosses_snapshot_floor(None, 0, 500_000));
+        assert!(indexed_crosses_snapshot_floor(Some(u32::MAX), 1, 500_000));
     }
 }
 
@@ -4198,7 +4235,25 @@ impl State {
                             // A remapped heap retains all virtual title
                             // slots, but table snapshots must still start
                             // at the I7.8 physical in-place boundary.
-                            .is_some_and(|host| group.needs_snapshot(heap, host.fresh_from(), table))
+                            .is_some_and(|host| {
+                                let floor = host.fresh_from();
+                                let indexed_max = (floor < host.count()).then(|| {
+                                    group
+                                        .indexed
+                                        .iter()
+                                        .map(|index| {
+                                            let constant = self.user_value(
+                                                compute,
+                                                index.constant_slot,
+                                                RootType::Constants,
+                                                index.constant_dword,
+                                            );
+                                            index.byte_offset.wrapping_add(constant << index.shift) / 32
+                                        })
+                                        .max()
+                                }).flatten();
+                                group.needs_snapshot(heap, floor, table, indexed_max)
+                            })
                     }),
                     _ => false,
                 };

@@ -1962,6 +1962,7 @@ impl HostHeap {
                 title_slots = h.count,
                 "I8.5 remapped view heaps restore per-draw snapshots of high descriptor tables"
             );
+            tracing::warn!("I8.7 root-constant indexed descriptors included in remapped snapshot boundary checks");
         }
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
