@@ -97,12 +97,22 @@ struct Made {
 /// I8.4: a console descriptor index can be larger than NVIDIA's one-million
 /// shader-visible heap. The slot map is read by shaders through a raw SRV at
 /// physical host slot zero. We deliberately do not recycle assigned title
-/// slots in this first bounded experiment: an in-flight command may still
-/// have read the previous mapping. Running out maps further views to null,
-/// never to an already-live descriptor.
+/// slots by default: an in-flight command may still have read the previous
+/// mapping. I8.8 can opt in to fence-lagged recycling of slots explicitly
+/// cleared by the title, cancelling retirement on a subsequent rewrite.
+/// Running out maps further views to null, never to an already-live descriptor.
 struct I84Remap {
     assigned: Vec<std::sync::atomic::AtomicU32>,
     next: std::sync::atomic::AtomicU32,
+    /// Physical slots which were null for the full GPU retirement window.
+    recycled: Mutex<Vec<u32>>,
+    /// Title slot generations and pending retirements, only in I8.8 mode.
+    versions: Vec<std::sync::atomic::AtomicU32>,
+    pending: Vec<std::sync::atomic::AtomicBool>,
+    recycle_cleared: bool,
+    cleared: std::sync::atomic::AtomicU64,
+    reclaimed: std::sync::atomic::AtomicU64,
+    reused: std::sync::atomic::AtomicU64,
     pool: u32,
     /// First physical slot available to new source indices. I8.6 keeps
     /// 1..500_000 at their I7.8 physical addresses instead of shuffling
@@ -148,14 +158,29 @@ impl I84Remap {
                 break;
             }
         }
-        let next = self.next.fetch_add(1, AcqRel);
-        if next >= self.pool {
-            assigned.store(0, Release);
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(pool = self.pool, "I8.4 remap host slots exhausted: subsequent views read null"));
-            return self.spill;
-        }
-        let physical = self.static_at + next;
+        // Only slots retired after the GPU completed the earlier use may
+        // re-enter this list. Avoid recycling a still-live title index.
+        let reused = if self.recycle_cleared {
+            self.recycled.lock().unwrap_or_else(|e| e.into_inner()).pop()
+        } else {
+            None
+        };
+        let physical = if let Some(physical) = reused {
+            let n = self.reused.fetch_add(1, AcqRel) + 1;
+            if n.is_power_of_two() && n >= 1024 {
+                tracing::warn!(reused = n, "I8.8 retired physical descriptor slots reused");
+            }
+            physical
+        } else {
+            let next = self.next.fetch_add(1, AcqRel);
+            if next >= self.pool {
+                assigned.store(0, Release);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(pool = self.pool, "I8.4 remap host slots exhausted: subsequent views read null"));
+                return self.spill;
+            }
+            self.static_at + next
+        };
         self.store(index, physical);
         assigned.store(physical + 1, Release);
         physical
@@ -175,6 +200,93 @@ impl I84Remap {
                 return known.checked_sub(1);
             }
         }
+    }
+
+    /// A valid title view cancels any older deferred release for this index.
+    /// Called under the same `Made` lock as the descriptor write, *before*
+    /// choosing a physical slot or writing the descriptor.
+    fn rewritten(&self, index: u32) {
+        if !self.recycle_cleared || index < self.identity_until {
+            return;
+        }
+        if let (Some(version), Some(pending)) = (self.versions.get(index as usize), self.pending.get(index as usize)) {
+            version.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            pending.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Begins the release of a descriptor that has become a null title
+    /// view. The host GPU fence, not the CPU's descriptor write, decides
+    /// when `reclaim` may actually return the physical slot.
+    fn cleared(&self, index: u32) -> Option<(u32, u32)> {
+        use std::sync::atomic::Ordering::{AcqRel, Release};
+        if !self.recycle_cleared || index < self.identity_until {
+            return None;
+        }
+        let pending = self.pending.get(index as usize)?;
+        if pending.compare_exchange(false, true, AcqRel, AcqRel).is_err() {
+            return None;
+        }
+        let Some(physical) = self.existing(index) else {
+            pending.store(false, Release);
+            return None;
+        };
+        let version = self.versions[index as usize].fetch_add(1, AcqRel).wrapping_add(1);
+        let n = self.cleared.fetch_add(1, AcqRel) + 1;
+        if n.is_power_of_two() && n >= 1024 {
+            tracing::warn!(cleared = n, "I8.8 title view slots queued for fence-lagged recycling");
+        }
+        Some((physical, version))
+    }
+
+    /// Only called once the host's delayed GPU-retirement queue drops an
+    /// object. A new title view invalidates its generation before writing.
+    fn reclaim(&self, index: u32, physical: u32, version: u32) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+        const BUSY: u32 = u32::MAX;
+        let (Some(assigned), Some(known), Some(pending)) = (
+            self.assigned.get(index as usize),
+            self.versions.get(index as usize),
+            self.pending.get(index as usize),
+        ) else { return false };
+        if known.load(Acquire) != version || !pending.load(Acquire) {
+            return false;
+        }
+        if assigned.compare_exchange(physical + 1, BUSY, AcqRel, Acquire).is_err() {
+            return false;
+        }
+        if known.load(Acquire) != version || !pending.load(Acquire) {
+            assigned.store(physical + 1, Release);
+            return false;
+        }
+        // Readers that race the release see either the old descriptor or
+        // the null map entry. No new writer can take this index while BUSY.
+        pending.store(false, Release);
+        self.store(index, self.null);
+        assigned.store(0, Release);
+        self.recycled.lock().unwrap_or_else(|e| e.into_inner()).push(physical);
+        let n = self.reclaimed.fetch_add(1, AcqRel) + 1;
+        if n.is_power_of_two() && n >= 1024 {
+            tracing::warn!(reclaimed = n, "I8.8 GPU-retired title physical slots returned");
+        }
+        true
+    }
+}
+
+/// Kept in host::retire until past the GPU fence and the ordinary bury lag.
+/// The upload buffer must outlive our raw atomic slot-map pointer even if
+/// the title destroys its heap while the retirement is still queued.
+struct I88RetiredSlot {
+    remap: std::sync::Arc<I84Remap>,
+    _map_buffer: ID3D12Resource,
+    index: u32,
+    physical: u32,
+    version: u32,
+}
+
+impl Drop for I88RetiredSlot {
+    fn drop(&mut self) {
+        self.remap.reclaim(self.index, self.physical, self.version);
     }
 }
 
@@ -227,7 +339,7 @@ pub(crate) struct HostHeap {
     raw: u32,
     /// Optional NVIDIA Pascal slot remapping; source indices elsewhere in
     /// the renderer retain the title's numbering.
-    i84_remap: Option<I84Remap>,
+    i84_remap: Option<std::sync::Arc<I84Remap>>,
     twins: Vec<std::sync::atomic::AtomicBool>,
     /// When each slot was written last (with `crate::book`; else empty).
     #[cfg(feature = "diagnostics")]
@@ -1880,9 +1992,20 @@ impl HostHeap {
             let map = strides.as_ref().map(|(_, _, data)| {
                 data + victory_shader::emit::VIEW_REMAP_BYTES as usize
             }).expect("I8.4 remapping requires a live upload-buffer slot map");
-            let remap = I84Remap {
+            let recycle_cleared = std::env::var("GABEGTA6_I88_RECYCLE_CLEARED_SLOTS")
+                .is_ok_and(|value| value.trim() == "1");
+            let remap = std::sync::Arc::new(I84Remap {
                 assigned: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
                 next: std::sync::atomic::AtomicU32::new(0),
+                recycled: Mutex::new(Vec::new()),
+                versions: (0..if recycle_cleared { count } else { 0 })
+                    .map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+                pending: (0..if recycle_cleared { count } else { 0 })
+                    .map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+                recycle_cleared,
+                cleared: std::sync::atomic::AtomicU64::new(0),
+                reclaimed: std::sync::atomic::AtomicU64::new(0),
+                reused: std::sync::atomic::AtomicU64::new(0),
                 pool,
                 static_at,
                 identity_until,
@@ -1890,7 +2013,7 @@ impl HostHeap {
                 spill: size - 2,
                 null,
                 map,
-            };
+            });
             // Unassigned title slots and indices beyond the title's heap
             // must read a valid *null*, never descriptor zero (the map).
             for index in 0..victory_shader::emit::SLOT_STRIDES_COUNT {
@@ -1908,6 +2031,9 @@ impl HostHeap {
             } else {
                 tracing::warn!(pool, static_at, identity_until, dynamic = extra, title = count,
                     "I8.4 physical descriptor layout (source indices retained)");
+            }
+            if recycle_cleared {
+                tracing::warn!("I8.8 fence-lagged physical slot recycling ON; a rewrite cancels a queued release");
             }
             remap
         });
@@ -3115,6 +3241,21 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// The title explicitly cleared a host-mirrored view. The descriptor
+    /// has already been replaced with a null SRV, so only now may the old
+    /// physical slot be scheduled for reuse after all queued GPU work.
+    fn retire_cleared_title_view(&self, index: u32) {
+        let (Some(remap), Some((map_buffer, _, _))) = (&self.i84_remap, &self.strides) else { return };
+        let Some((physical, version)) = remap.cleared(index) else { return };
+        crate::host::retire(I88RetiredSlot {
+            remap: std::sync::Arc::clone(remap),
+            _map_buffer: map_buffer.clone(),
+            index,
+            physical,
+            version,
+        });
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
@@ -3571,6 +3712,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
+                self.retire_cleared_title_view(index);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -3579,6 +3721,9 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            if let Some(remap) = &self.i84_remap {
+                remap.rewritten(index);
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -5400,6 +5545,13 @@ mod tests {
         let remap = I84Remap {
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
+            recycled: Mutex::new(Vec::new()),
+            versions: Vec::new(),
+            pending: Vec::new(),
+            recycle_cleared: false,
+            cleared: std::sync::atomic::AtomicU64::new(0),
+            reclaimed: std::sync::atomic::AtomicU64::new(0),
+            reused: std::sync::atomic::AtomicU64::new(0),
             pool: 3,
             static_at: 1,
             identity_until: 0,
@@ -5436,6 +5588,13 @@ mod tests {
         let remap = I84Remap {
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
+            recycled: Mutex::new(Vec::new()),
+            versions: Vec::new(),
+            pending: Vec::new(),
+            recycle_cleared: false,
+            cleared: std::sync::atomic::AtomicU64::new(0),
+            reclaimed: std::sync::atomic::AtomicU64::new(0),
+            reused: std::sync::atomic::AtomicU64::new(0),
             pool: 3,
             static_at: 4,
             identity_until: 4,
@@ -5461,6 +5620,80 @@ mod tests {
         assert_eq!(map[4].load(Acquire), 4);
         assert_eq!(map[0].load(Acquire), 5);
         assert_eq!(map[8].load(Acquire), null);
+    }
+
+    #[test]
+    fn i88_only_reuses_cleared_high_slots_after_gpu_retirement() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire};
+        let null = 63;
+        let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
+        let remap = I84Remap {
+            assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            next: AtomicU32::new(0),
+            recycled: Mutex::new(Vec::new()),
+            versions: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            pending: (0..16).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            recycle_cleared: true,
+            cleared: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            pool: 2,
+            static_at: 4,
+            identity_until: 4,
+            dynamic_at: 6,
+            spill: 62,
+            null,
+            map: map.as_ptr() as usize,
+        };
+        assert_eq!(remap.title_slot(1), 1, "I8.6 identity-low indices are never recycled");
+        assert_eq!(remap.title_slot(4), 4);
+        assert_eq!(remap.title_slot(5), 5);
+        let (physical, version) = remap.cleared(4).expect("first clear retires");
+        assert_eq!(physical, 4);
+        assert!(remap.cleared(4).is_none(), "do not double-queue one title index");
+        assert_eq!(remap.existing(4), Some(4), "mapped until GPU fence retirement");
+        assert_eq!(remap.title_slot(6), remap.spill, "never reuse before retirement");
+        assert!(remap.reclaim(4, physical, version));
+        assert_eq!(remap.existing(4), None);
+        assert_eq!(map[4].load(Acquire), null);
+        assert_eq!(remap.title_slot(6), 4, "released physical descriptor is reusable");
+        assert_eq!(map[6].load(Acquire), 4);
+        assert_eq!(remap.reused.load(Acquire), 1);
+        assert_eq!(remap.reclaimed.load(Acquire), 1);
+    }
+
+    #[test]
+    fn i88_rewriting_title_slot_cancels_pending_retirement() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire};
+        let null = 63;
+        let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
+        let remap = I84Remap {
+            assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            next: AtomicU32::new(0),
+            recycled: Mutex::new(Vec::new()),
+            versions: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            pending: (0..16).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            recycle_cleared: true,
+            cleared: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            pool: 2,
+            static_at: 4,
+            identity_until: 4,
+            dynamic_at: 6,
+            spill: 62,
+            null,
+            map: map.as_ptr() as usize,
+        };
+        assert_eq!(remap.title_slot(4), 4);
+        let (physical, version) = remap.cleared(4).expect("first clear retires");
+        remap.rewritten(4);
+        assert!(!remap.reclaim(4, physical, version));
+        assert_eq!(remap.existing(4), Some(4));
+        assert_eq!(map[4].load(Acquire), 4);
+        let (physical, version) = remap.cleared(4).expect("can retire again after rewrite");
+        assert!(remap.reclaim(4, physical, version));
+        assert_eq!(remap.existing(4), None);
     }
 
     #[test]
