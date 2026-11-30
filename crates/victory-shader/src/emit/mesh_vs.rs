@@ -75,6 +75,7 @@ fn same(a: &SigElement, b: &SigElement) -> bool {
     a.name.eq_ignore_ascii_case(&b.name) && a.index == b.index
 }
 
+#[cfg(test)]
 fn build(
     ms: &MeshCompute,
     vertex: &[SigElement],
@@ -232,7 +233,7 @@ fn build_mode(
         };
         for col in 0..s.outputs[id].cols {
             let value = if let Some(ret) = packed {
-                Some(s.m.extract(b, ret, col as usize))
+                Some(s.m.extract(b, ret, u32::from(col)))
             } else { match *source {
                 Source::Zero => None,
                 Source::Weights => {
