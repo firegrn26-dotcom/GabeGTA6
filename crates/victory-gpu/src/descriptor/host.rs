@@ -219,12 +219,12 @@ impl I84Remap {
     /// view. The host GPU fence, not the CPU's descriptor write, decides
     /// when `reclaim` may actually return the physical slot.
     fn cleared(&self, index: u32) -> Option<(u32, u32)> {
-        use std::sync::atomic::Ordering::{AcqRel, Release};
+        use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
         if !self.recycle_cleared || (index > 0 && index < self.identity_until) {
             return None;
         }
         let pending = self.pending.get(index as usize)?;
-        if pending.compare_exchange(false, true, AcqRel, AcqRel).is_err() {
+        if pending.compare_exchange(false, true, AcqRel, Acquire).is_err() {
             return None;
         }
         let Some(physical) = self.existing(index) else {
