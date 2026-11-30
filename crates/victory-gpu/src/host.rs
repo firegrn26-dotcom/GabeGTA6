@@ -7326,8 +7326,8 @@ impl HostList {
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
         barriers.extend(buffers.firsts().filter_map(|(buffer, first)| {
-            (*first != D3D12_RESOURCE_STATE_COMMON.0 as u32).then(|| {
-                transition(buffer, D3D12_RESOURCE_STATE_COMMON, host_state(*first))
+            (first != D3D12_RESOURCE_STATE_COMMON.0 as u32).then(|| {
+                transition(buffer, D3D12_RESOURCE_STATE_COMMON, host_state(first))
             })
         }));
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
