@@ -482,9 +482,16 @@ fn i77_inspect_compute(
     let dxil = &translated.host.dxil;
     let header = victory_shader::Container::parse(dxil)
         .ok()
-        .and_then(|c| c.part(victory_shader::FourCC::DXIL))
-        .and_then(|p| victory_shader::DxilProgram::parse(p.data).ok())
-        .map(|p| format!("{:?} {}.{} DXIL {}", p.kind, p.shader_model.0, p.shader_model.1, p.dxil_version))
+        .and_then(|c| {
+            c.part(victory_shader::FourCC::DXIL)
+                .and_then(|part| victory_shader::DxilProgram::parse(part.data).ok())
+                .map(|p| {
+                    format!(
+                        "{:?} {}.{} DXIL {}",
+                        p.kind, p.shader_model.0, p.shader_model.1, p.dxil_version
+                    )
+                })
+        })
         .unwrap_or_else(|| "unreadable DXIL container".to_owned());
     let root_dwords: u32 = params
         .iter()
