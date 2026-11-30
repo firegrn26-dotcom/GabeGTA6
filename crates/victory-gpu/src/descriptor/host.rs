@@ -104,6 +104,11 @@ struct I84Remap {
     assigned: Vec<std::sync::atomic::AtomicU32>,
     next: std::sync::atomic::AtomicU32,
     pool: u32,
+    /// First physical slot available to new source indices. I8.6 keeps
+    /// 1..500_000 at their I7.8 physical addresses instead of shuffling
+    /// every legacy descriptor through the sparse allocator.
+    static_at: u32,
+    identity_until: u32,
     dynamic_at: u32,
     spill: u32,
     null: u32,
@@ -125,6 +130,9 @@ impl I84Remap {
 
     fn title_slot(&self, index: u32) -> u32 {
         use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+        if index > 0 && index < self.identity_until {
+            return index;
+        }
         let Some(assigned) = self.assigned.get(index as usize) else { return self.spill };
         const BUSY: u32 = u32::MAX;
         loop {
@@ -147,13 +155,16 @@ impl I84Remap {
             SAID.call_once(|| tracing::warn!(pool = self.pool, "I8.4 remap host slots exhausted: subsequent views read null"));
             return self.spill;
         }
-        let physical = 1 + next;
+        let physical = self.static_at + next;
         self.store(index, physical);
         assigned.store(physical + 1, Release);
         physical
     }
 
     fn existing(&self, index: u32) -> Option<u32> {
+        if index > 0 && index < self.identity_until {
+            return Some(index);
+        }
         const BUSY: u32 = u32::MAX;
         let assigned = self.assigned.get(index as usize)?;
         loop {
@@ -1853,8 +1864,14 @@ impl HostHeap {
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let i84_remap = remapped.then(|| {
             const OWN: u32 = 3; // slot map, spill and null descriptors
-            let pool = size - extra - OWN;
-            let dynamic_at = pool + 1;
+            let dynamic_at = size - extra - OWN + 1;
+            let identity_low = std::env::var("VICTORY_I86_IDENTITY_LOW_SLOTS")
+                .is_ok_and(|value| value.trim() == "1");
+            // Physical slot zero holds the map. Source slot zero, if used,
+            // is therefore allocated above the identity region too.
+            let identity_until = if identity_low { I85_REFERENCE_TABLE_FLOOR } else { 0 };
+            let static_at = if identity_low { identity_until } else { 1 };
+            let pool = dynamic_at - static_at;
             let null = size - 1;
             let map = strides.as_ref().map(|(_, _, data)| {
                 data + victory_shader::emit::VIEW_REMAP_BYTES as usize
@@ -1863,6 +1880,8 @@ impl HostHeap {
                 assigned: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
                 next: std::sync::atomic::AtomicU32::new(0),
                 pool,
+                static_at,
+                identity_until,
                 dynamic_at,
                 spill: size - 2,
                 null,
@@ -1873,10 +1892,14 @@ impl HostHeap {
             for index in 0..victory_shader::emit::SLOT_STRIDES_COUNT {
                 remap.store(index, null);
             }
+            for index in 1..identity_until {
+                remap.store(index, index);
+            }
             for d in 0..extra {
                 remap.store(count + d, dynamic_at + d);
             }
-            tracing::warn!(pool, dynamic = extra, title = count, "I8.4 physical descriptor layout (source indices retained)");
+            tracing::warn!(pool, static_at, identity_until, dynamic = extra, title = count,
+                "I8.6 opt-in low-slot identity layout (I8.4 sparse remap elsewhere)");
             remap
         });
         let h = HostHeap {
@@ -5368,6 +5391,8 @@ mod tests {
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
             pool: 3,
+            static_at: 1,
+            identity_until: 0,
             dynamic_at: 4,
             spill: 7,
             null,
@@ -5394,6 +5419,41 @@ mod tests {
     }
 
     #[test]
+    fn i86_preserves_pascal_low_slots_and_allocates_only_high_slots() {
+        use std::sync::atomic::{AtomicU32, Ordering::Acquire};
+        let null = 15;
+        let map: Vec<_> = (0..128).map(|_| AtomicU32::new(null)).collect();
+        let remap = I84Remap {
+            assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            next: AtomicU32::new(0),
+            pool: 3,
+            static_at: 4,
+            identity_until: 4,
+            dynamic_at: 7,
+            spill: 14,
+            null,
+            map: map.as_ptr() as usize,
+        };
+        for index in 1..remap.identity_until {
+            remap.store(index, index);
+        }
+        assert_eq!(remap.title_slot(1), 1);
+        assert_eq!(remap.title_slot(3), 3);
+        assert_eq!(remap.existing(2), Some(2));
+        assert_eq!(remap.next.load(Acquire), 0);
+        assert_eq!(remap.title_slot(4), 4);
+        assert_eq!(remap.title_slot(0), 5, "source slot zero cannot occupy the map's physical slot zero");
+        assert_eq!(remap.title_slot(15), 6);
+        assert_eq!(remap.title_slot(8), remap.spill);
+        assert_eq!(remap.next.load(Acquire), 4);
+        assert_eq!(map[1].load(Acquire), 1);
+        assert_eq!(map[2].load(Acquire), 2);
+        assert_eq!(map[4].load(Acquire), 4);
+        assert_eq!(map[0].load(Acquire), 5);
+        assert_eq!(map[8].load(Acquire), null);
+    }
+
+    #[test]
     #[ignore = "run alone on Windows WARP with VICTORY_I84_VIEW_REMAP=1 and VICTORY_I84_VIEW_REMAP_FORCE=1"]
     fn i84_warp_physical_heap_preserves_far_title_indices() {
         use std::sync::atomic::Ordering::Acquire;
@@ -5405,18 +5465,31 @@ mod tests {
         assert_eq!(host.count(), 1_245_184);
         assert_eq!(host.fresh_from(), 500_000, "I8.5 restores I7.8 high descriptor-table snapshots");
         assert_eq!(map.next.load(Acquire), 0, "null-filling physical heap must not allocate title slots");
-        assert!(map.pool >= 700_000);
+        let identity_low = std::env::var("VICTORY_I86_IDENTITY_LOW_SLOTS").as_deref() == Ok("1");
+        if identity_low {
+            assert_eq!(map.identity_until, 500_000);
+            assert_eq!(map.static_at, 500_000);
+            assert_eq!(host.physical_slot(12), 12);
+            assert_eq!(host.physical_slot(499_999), 499_999);
+            assert!(map.pool >= 200_000);
+        } else {
+            assert_eq!(map.static_at, 1);
+            assert!(map.pool >= 700_000);
+        }
         let a = host.physical_slot(1_200_000);
         let b = host.physical_slot(1_244_000);
         assert_ne!(a, b);
-        assert!((1..=map.pool).contains(&a));
-        assert!((1..=map.pool).contains(&b));
+        assert!((map.static_at..map.dynamic_at).contains(&a));
+        assert!((map.static_at..map.dynamic_at).contains(&b));
         // SAFETY: mapped upload memory remains live in `host.strides`.
         unsafe {
             let entries = map.map as *const std::sync::atomic::AtomicU32;
             assert_eq!((*entries.add(1_200_000)).load(Acquire), a);
             assert_eq!((*entries.add(1_244_000)).load(Acquire), b);
             assert_eq!((*entries.add(1_100_000)).load(Acquire), map.null);
+            if identity_low {
+                assert_eq!((*entries.add(499_999)).load(Acquire), 499_999);
+            }
             assert_eq!((*entries.add(host.count() as usize)).load(Acquire), map.dynamic_at);
         }
         assert_eq!(host.physical_slot(host.count()), map.dynamic_at);
