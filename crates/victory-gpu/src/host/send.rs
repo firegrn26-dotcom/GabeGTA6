@@ -27,6 +27,30 @@ pub(super) fn own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
 }
 
+/// I7.8: restore explicitly written title buffers before their next use in
+/// the same ExecuteCommandLists batch. A buffer promoted from COMMON to
+/// COPY_DEST does not implicitly decay between lists submitted together;
+/// reading it through a root SRV then triggers D3D12 debug message 538.
+/// Off by default so its extra resource barriers can be compared against
+/// the existing Safe reference without affecting unrelated runs.
+fn restore_state() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_I78_SEND_STATE_RESTORE").is_some_and(|v| v == "1"))
+}
+
+fn state_after_send(hashed: bool, changed: bool, restore: bool) -> Option<D3D12_RESOURCE_STATES> {
+    if restore {
+        // Leave the buffer at COMMON: subsequent SRV/UAV access can promote
+        // it again. An explicit transition to SRV would persist and break
+        // the next frame's assumption that its upload begins at COMMON.
+        Some(D3D12_RESOURCE_STATE_COMMON)
+    } else if hashed && changed {
+        Some(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+    } else {
+        None
+    }
+}
+
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
@@ -272,7 +296,6 @@ impl Own {
     ) {
         // (With `crate::host::upq`: a copy of the memory in the card's.)
         let source = from.unwrap_or(&self.memory.buffer);
-        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
@@ -290,10 +313,15 @@ impl Own {
             }
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && let Some(after) = state_after_send(hashed, !copy.runs.is_empty() || copy.pairs.1 > 0, restore_state())
+                && was != after
             {
-                last.push(transition(&shadow.buffer, was, read));
+                // An upcheck may leave COPY_DEST even with no new dirty
+                // runs. When opted in, restore those buffers as well.
+                // All I7.8 buffers return to COMMON so later root SRV or
+                // UAV uses may promote them independently, and buffers
+                // decay between ExecuteCommandLists submissions.
+                last.push(transition(&shadow.buffer, was, after));
             }
         }
         // SAFETY: the caller's; live objects.
@@ -335,5 +363,25 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod send_state_tests {
+    use super::*;
+
+    #[test]
+    fn i78_is_opt_in_and_preserves_existing_hashed_copy_behavior() {
+        assert_eq!(state_after_send(false, true, false), None);
+        assert_eq!(state_after_send(true, false, false), None);
+        assert_eq!(state_after_send(true, true, false), Some(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+    }
+
+    #[test]
+    fn i78_restores_even_unchanged_upchecked_buffers() {
+        assert_eq!(state_after_send(true, false, true), Some(D3D12_RESOURCE_STATE_COMMON));
+        assert_eq!(state_after_send(true, true, true), Some(D3D12_RESOURCE_STATE_COMMON));
+        assert_eq!(state_after_send(false, false, true), Some(D3D12_RESOURCE_STATE_COMMON));
+        assert_eq!(state_after_send(false, true, true), Some(D3D12_RESOURCE_STATE_COMMON));
     }
 }

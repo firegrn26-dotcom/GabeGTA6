@@ -30,6 +30,7 @@ param(
     [switch]$WaveWideLastResort,
     [switch]$PsoInspect,
     [switch]$PsoValidatedRetry,
+    [switch]$SendStateRestore,
     [switch]$MeshWorkCensus,
     [switch]$MeshCommands,
     [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
@@ -43,7 +44,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $PixCapture -or $PixDllPath -or $PixAutoAfterSeconds -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $OfflineComputeFallback -or $WaveWideLastResort -or $PsoInspect -or $PsoValidatedRetry -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $PixCapture -or $PixDllPath -or $PixAutoAfterSeconds -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $OfflineComputeFallback -or $WaveWideLastResort -or $PsoInspect -or $PsoValidatedRetry -or $SendStateRestore -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -115,6 +116,9 @@ if ($PsoValidatedRetry -and -not $PsoInspect) {
 }
 if ($PsoInspect -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $WaveWideLastResort -or $Wpr -or $PixCapture -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshBatchCountGate -or $MeshCountGate -or $MeshWorkCensus -or $MeshCommands -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $Performance)) {
     throw 'I7.7 PSO inspection requires the I7.5 Safe 120-second reference, without any other GPU experiment.'
+}
+if ($SendStateRestore -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $Wpr -or $PixCapture -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $WaveWideLastResort -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshBatchCountGate -or $MeshCountGate -or $MeshWorkCensus -or $MeshCommands)) {
+    throw 'I7.8 -SendStateRestore requires the I7.5 Safe 120-second reference without other GPU experiments.'
 }
 
 if ($Wpr -and $Performance) {
@@ -203,6 +207,7 @@ try {
     Write-Host "I7.6 wave-wide last resort: $(if ($WaveWideLastResort) { 'ON (experimental; risk of GPU hang/device loss)' } else { 'off (reference)' })"
     Write-Host "I7.7 PSO/D3D12 debug inspection: $(if ($PsoInspect) { 'ON (diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I7.7 validator-signed PSO retry (three known hashes): $(if ($PsoValidatedRetry) { 'ON (experimental)' } else { 'off' })"
+    Write-Host "I7.8 restore COPY_DEST states after GPU uploads: $(if ($SendStateRestore) { 'ON (experimental)' } else { 'off (reference)' })"
     Write-Host "I5.9 GPU work census + manual scene markers: $(if ($MeshWorkCensus) { 'ON (GPU readback sample; F9 cutscene, F10 gameplay; NOT an FPS benchmark)' } else { 'off' })"
     Write-Host "I6.1 CPU command census + automatic frame fingerprints: $(if ($MeshCommands) { 'ON (mesh fallback only; NO manual markers; not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.7 mesh output buffer: $MeshOutputMB MiB $(if ($MeshOutputMB -eq 64) { '(reference)' } else { '(opt-in capacity experiment)' })"
@@ -242,6 +247,7 @@ try {
     if ($WaveWideLastResort) { $launch.WaveWideLastResort = $true }
     if ($PsoInspect) { $launch.PsoInspect = $true }
     if ($PsoValidatedRetry) { $launch.PsoValidatedRetry = $true }
+    if ($SendStateRestore) { $launch.SendStateRestore = $true }
     if ($MeshWorkCensus) { $launch.MeshWorkCensus = $true }
     if ($MeshCommands) { $launch.MeshCommands = $true }
     if ($MeshOutputMB -ne 64) { $launch.MeshOutputMB = $MeshOutputMB }
