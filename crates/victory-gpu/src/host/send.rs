@@ -33,7 +33,7 @@ pub(super) fn own() -> bool {
 /// reading it through a root SRV then triggers D3D12 debug message 538.
 /// Off by default so its extra resource barriers can be compared against
 /// the existing Safe reference without affecting unrelated runs.
-fn restore_state() -> bool {
+pub(super) fn restore_state() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_I78_SEND_STATE_RESTORE").is_some_and(|v| v == "1"))
 }
@@ -197,6 +197,24 @@ pub(super) fn give_back(memory: Memory) {
 /// microseconds of taking them out of the CPU sides.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// I7.9: opt-in resource-state evidence for I7.8's upload path. Index 0 is
+/// examined buffers; 1/2/3 are barriers recorded from COPY_DEST/UAV/other
+/// known states to COMMON; 4 has no known prior state; 5 is already COMMON.
+/// These are CPU command-recording counts, not proof that D3D12 executed the
+/// barriers or that debug-layer message 538 disappeared.
+pub(super) static RESTORE_STATS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn restore_bucket(before: Option<D3D12_RESOURCE_STATES>) -> usize {
+    match before {
+        Some(s) if s == D3D12_RESOURCE_STATE_COPY_DEST => 1,
+        Some(s) if s == D3D12_RESOURCE_STATE_UNORDERED_ACCESS => 2,
+        Some(s) if s == D3D12_RESOURCE_STATE_COMMON => 5,
+        Some(_) => 3,
+        None => 4,
+    }
+}
+
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
 struct Copy {
@@ -298,6 +316,7 @@ impl Own {
         let source = from.unwrap_or(&self.memory.buffer);
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
+        let restore = restore_state();
         let (mut first, mut last) = (Vec::new(), Vec::new());
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
@@ -312,8 +331,12 @@ impl Own {
                 state = Some(write);
             }
             let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            if restore {
+                RESTORE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                RESTORE_STATS[restore_bucket(state)].fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(was) = state
-                && let Some(after) = state_after_send(hashed, !copy.runs.is_empty() || copy.pairs.1 > 0, restore_state())
+                && let Some(after) = state_after_send(hashed, !copy.runs.is_empty() || copy.pairs.1 > 0, restore)
                 && was != after
             {
                 // An upcheck may leave COPY_DEST even with no new dirty
@@ -383,5 +406,14 @@ mod send_state_tests {
         assert_eq!(state_after_send(true, true, true), Some(D3D12_RESOURCE_STATE_COMMON));
         assert_eq!(state_after_send(false, false, true), Some(D3D12_RESOURCE_STATE_COMMON));
         assert_eq!(state_after_send(false, true, true), Some(D3D12_RESOURCE_STATE_COMMON));
+    }
+
+    #[test]
+    fn i79_classifies_recorded_barriers_and_skips_without_claiming_gpu_execution() {
+        assert_eq!(restore_bucket(Some(D3D12_RESOURCE_STATE_COPY_DEST)), 1);
+        assert_eq!(restore_bucket(Some(D3D12_RESOURCE_STATE_UNORDERED_ACCESS)), 2);
+        assert_eq!(restore_bucket(Some(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)), 3);
+        assert_eq!(restore_bucket(None), 4);
+        assert_eq!(restore_bucket(Some(D3D12_RESOURCE_STATE_COMMON)), 5);
     }
 }

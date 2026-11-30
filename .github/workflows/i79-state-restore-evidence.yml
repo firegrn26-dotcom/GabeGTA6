@@ -1,0 +1,52 @@
+name: I7.9 State Restore Evidence
+
+on:
+  push:
+    branches: [diag-cp02i-i79-state-restore-evidence]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i79:
+    name: Windows tests and I7.9 correctness bundle
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test shader Wave64 translations
+        run: cargo test --locked -p victory-shader --lib
+      - name: Test GPU send-state transitions
+        run: cargo test --locked -p victory-gpu --lib
+      - name: Clippy shader translator
+        run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
+      - name: Clippy GPU host
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: PowerShell launcher self-tests
+        shell: pwsh
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+          if (-not (Test-Path -LiteralPath 'scripts\i79-ab-state-debug.ps1')) { throw 'I7.9 orchestrator missing' }
+      - name: Build diagnostic Windows host
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package flat Windows bundle
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I79-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          if (Get-ChildItem -Path $out -Recurse -File -Include *.zip,*.rar) { throw 'Nested archive in I7.9 bundle' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I79-Windows
+          path: GabeGTA6-I79-windows/

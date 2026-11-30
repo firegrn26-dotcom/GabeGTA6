@@ -3889,6 +3889,15 @@ fn late_line(frames: f64) {
                 t[2],
                 t[3] / 1000.0,
             );
+            if send::restore_state() {
+                let s: Vec<f64> = send::RESTORE_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+                tracing::info!(
+                    "I7.9 upload-state evidence per frame: {:.1} buffers inspected; {:.1} COPY_DEST to COMMON, {:.1} UAV to COMMON, \
+                     {:.1} other states to COMMON; {:.1} skipped without a known prior state, {:.1} already COMMON; \
+                     barriers RECORDED on CPU (not GPU-validated, check D3D12 debug message 538 separately)",
+                    s[0], s[1], s[2], s[3], s[4], s[5],
+                );
+            }
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
