@@ -3271,6 +3271,20 @@ impl HostHeap {
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
+            // The initial heap-cap warning only says how many slots the
+            // title allocated. This counts slots that a command actually
+            // asks the host to mirror, which is stronger evidence that the
+            // cap loses a resource. The shader's *own* index is not known
+            // here; never call this proof of a shader out-of-bounds read.
+            #[cfg(feature = "diagnostics")]
+            if crate::switch::on("VICTORY_I77_PSO_INSPECT") {
+                static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let times = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if times.is_power_of_two() {
+                    tracing::warn!(index, mirrored = self.count, times, for_draw,
+                        "I7.7 active title descriptor beyond host mirrored slots (not a proven shader read)");
+                }
+            }
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -4523,24 +4537,38 @@ fn make_twinned(
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
-                // Each texture is said once (the first 64), with how many times
-                // such a view was asked for so far: what shaders write through
-                // them is lost.
-                static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
-                static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                // I7.7: a placed *SRV* can also reach here if its host
+                // resource could not be made. Older logs incorrectly called
+                // every such failure an unordered write, overstating how
+                // many UAV writes were actually lost. Keep separate totals.
+                // BC1/BC7 views are often sampled SRVs; a typed UAV on a
+                // block-compressed format is not legal on host D3D12.
+                static SAID: Mutex<std::collections::BTreeSet<(bool, u64)>> = Mutex::new(std::collections::BTreeSet::new());
+                static TIMES: [std::sync::atomic::AtomicU64; 2] = [
+                    const { std::sync::atomic::AtomicU64::new(0) };
+                    2
+                ];
+                let times = TIMES[usize::from(*unordered)]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-                if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
-                    tracing::warn!(
-                        address = format_args!("{at:#x}"),
-                        times,
-                        "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
-                        &desc[..10]
-                    );
+                if (said.len() < 64 && said.insert((*unordered, at))) || times.is_power_of_two() {
+                    let compressed = matches!(desc[0], 70..=86 | 94..=99);
+                    if *unordered {
+                        tracing::warn!(
+                            address = format_args!("{at:#x}"), times,
+                            view_format = desc[0], resource_format = resource[8], compressed,
+                            "placed unordered texture view not mirrored (null: writes through it are lost): resource {resource:?}, view {:?}",
+                            &desc[..10]
+                        );
+                    } else {
+                        tracing::warn!(
+                            address = format_args!("{at:#x}"), times,
+                            view_format = desc[0], resource_format = resource[8], compressed,
+                            "placed shader texture view not mirrored (null: reads return zero): resource {resource:?}, view {:?}",
+                            &desc[..10]
+                        );
+                    }
                 }
                 return None;
             }
