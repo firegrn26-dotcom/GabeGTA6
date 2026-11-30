@@ -1,0 +1,50 @@
+name: I7.3 FSPX Root Constants
+
+on:
+  push:
+    branches: [diag-cp02i-i73-fspx-abi]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i73:
+    name: Windows shader tests and I7.3 diagnostic ZIP
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test synthetic FSPX root signatures and rejection cases
+        run: >-
+          cargo test --locked -p victory-shader --lib
+          i73_fspx -- --nocapture --test-threads=1
+      - name: Test all shader translation regressions
+        run: cargo test --locked -p victory-shader --lib
+      - name: Check GPU and shader source, including diagnostics
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: Validate bounded non-admin launchers without game data
+        shell: pwsh
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+      - name: Build diagnostic host
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package program, scripts and documentation only
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I73-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I73-Windows
+          path: GabeGTA6-I73-windows/

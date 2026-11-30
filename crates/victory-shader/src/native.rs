@@ -509,15 +509,27 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     // VGPRs in granules of 4 (wave64) or 8 (wave32).
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
+    let rsrc2 = u32_at(packet, PACKET_RSRC2)?;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
-    for e in meta
+    let records = meta
         .get(FSPX_RECORDS..)
         .unwrap_or(&[])
         .as_chunks::<FSPX_RECORD>()
-        .0
-    {
+        .0;
+    // FSPX's resource records carry the start of a root-constants range,
+    // but no count. Unlike a table or a root descriptor, its size is the
+    // distance to the next user-data parameter (or the end of USER_SGPR).
+    // Immediate samplers do not occupy user SGPRs.
+    let user_sgprs = (rsrc2 >> 1) & 0x1f;
+    let starts: Vec<u8> = records
+        .iter()
+        .take_while(|e| e[0] != 0x43)
+        .filter(|e| e[0] == 0x41 && RootType::from_raw(e[5].into()) != RootType::ImmediateSampler)
+        .map(|e| e[21])
+        .collect();
+    for e in records {
         match e[0] {
             0x41 => {}
             0x42 => continue,
@@ -546,6 +558,18 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             RootType::Descriptor => 2,
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
+            RootType::Constants => {
+                let end = starts
+                    .iter()
+                    .copied()
+                    .map(u32::from)
+                    .filter(|&start| start > u32::from(u.user_data))
+                    .min()
+                    .unwrap_or(user_sgprs);
+                end.checked_sub(u32::from(u.user_data))
+                    .filter(|&n| n > 0 && end <= user_sgprs)
+                    .ok_or(Malformed("FSPX root constants past the user SGPRs"))?
+            }
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
         if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
@@ -567,7 +591,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         layout,
         used,
         io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+            rsrc2,
             threads: [threads(0)?, threads(1)?, threads(2)?],
         }),
         code: code.to_vec(),
@@ -1270,5 +1294,119 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+
+    /// Synthetic FSPX records, without material from a commercial title.
+    fn fspx_resource(kind: u8, root: u8, register: u32, user_data: u8, slot: u8) -> [u8; 32] {
+        let mut record = [0u8; 32];
+        record[0] = 0x41;
+        record[4] = kind;
+        record[5] = root;
+        record[12..16].copy_from_slice(&register.to_le_bytes());
+        record[16] = 1;
+        record[20..23].copy_from_slice(&[4, user_data, slot]);
+        record[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        record
+    }
+
+    fn fspx(records: &[[u8; 32]], user_sgprs: u32) -> Vec<u8> {
+        let code = 0xBF81_0000u32.to_le_bytes(); // s_endpgm
+        let mut packet = vec![0u8; 0x1c];
+        packet[PACKET_THREADS..PACKET_THREADS + 6]
+            .copy_from_slice(&[64, 0, 1, 0, 1, 0]);
+        packet[PACKET_RSRC1..PACKET_RSRC1 + 4].copy_from_slice(&3u32.to_le_bytes());
+        packet[PACKET_RSRC2..PACKET_RSRC2 + 4]
+            .copy_from_slice(&(user_sgprs << 1).to_le_bytes());
+        let mut meta = vec![0u8; FSPX_RECORDS];
+        meta[8..12].copy_from_slice(&1u32.to_le_bytes()); // One code dword.
+        meta[20] = 0x40;
+        meta[22] = records.len() as u8;
+        for record in records {
+            meta.extend_from_slice(record);
+        }
+        let mut hash = [0u8; FSPX_RECORD];
+        hash[0] = 0x43;
+        meta.extend_from_slice(&hash);
+        let meta_size = (meta.len() - 0x14) as u32;
+        meta[4..8].copy_from_slice(&meta_size.to_le_bytes());
+
+        let entries: [(u32, &[u8]); 3] = [
+            (FSPX_PACKET, &packet),
+            (FSPX_CODE, &code),
+            (FSPX_METADATA, &meta),
+        ];
+        let mut data = vec![0u8; FSPX_HEADER + 16 * entries.len()];
+        data[..4].copy_from_slice(b"FSPX");
+        data[4..8].copy_from_slice(&FSPX_VERSION.to_le_bytes());
+        data[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, (kind, bytes)) in entries.iter().enumerate() {
+            let start = data.len();
+            let at = FSPX_HEADER + i * 16;
+            data[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            data[at + 4..at + 8].copy_from_slice(&(start as u32).to_le_bytes());
+            data[at + 8..at + 12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            data.extend_from_slice(bytes);
+        }
+        let total_size = data.len() as u32;
+        data[12..16].copy_from_slice(&total_size.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn i73_fspx_root_constants_extend_to_next_user_parameter() {
+        let layout = |records: &[[u8; 32]], user_sgprs: u32| {
+            native_programs(&fspx(records, user_sgprs)).unwrap()[0].layout.clone()
+        };
+        let roots = [
+            fspx_resource(2, 3, 0, 4, 0),
+            fspx_resource(2, 0, 500, 5, 1),
+            fspx_resource(0, 1, 0, 7, 2),
+        ];
+        let result = layout(&roots, 9);
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].root, RootType::Table);
+        assert_eq!(result[1].root, RootType::Constants);
+        assert_eq!((result[1].user_data, result[1].sgprs), (5, 2));
+        assert_eq!((result[2].user_data, result[2].sgprs), (7, 2));
+    }
+
+    #[test]
+    fn i73_fspx_last_root_constants_use_remaining_user_sgprs() {
+        let roots = [
+            fspx_resource(2, 3, 0, 4, 0),
+            fspx_resource(2, 3, 1, 5, 1),
+            fspx_resource(2, 0, 500, 6, 2),
+            fspx_resource(1, 4, 0, 0, 3), // Immediate sampler occupies no SGPRs.
+        ];
+        let native = native_programs(&fspx(&roots, 12)).unwrap();
+        let p = &native[0];
+        assert_eq!(p.code, 0xBF81_0000u32.to_le_bytes());
+        assert_eq!(p.layout.len(), 3);
+        assert_eq!(p.layout[2].root, RootType::Constants);
+        assert_eq!((p.layout[2].user_data, p.layout[2].sgprs), (6, 6));
+        assert_eq!(p.used.len(), 4);
+        assert_eq!(p.used[3].root, RootType::ImmediateSampler);
+    }
+
+    #[test]
+    fn i73_fspx_invalid_constant_ranges_and_unknown_roots_fail_closed() {
+        let invalid = [fspx_resource(2, 0, 0, 8, 0)];
+        assert_eq!(
+            native_programs(&fspx(&invalid, 8)).unwrap_err(),
+            Malformed("FSPX root constants past the user SGPRs")
+        );
+        let invalid_with_later_start = [
+            fspx_resource(2, 0, 0, 5, 0),
+            fspx_resource(2, 3, 0, 11, 1),
+        ];
+        assert_eq!(
+            native_programs(&fspx(&invalid_with_later_start, 8)).unwrap_err(),
+            Malformed("FSPX root constants past the user SGPRs")
+        );
+        let unsupported = [fspx_resource(2, 2, 0, 4, 0)];
+        assert_eq!(
+            native_programs(&fspx(&unsupported, 8)).unwrap_err(),
+            Malformed("an FSPX resource of an unknown root type")
+        );
     }
 }
