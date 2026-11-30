@@ -670,6 +670,35 @@ pub fn emit(
                 }
             }
         }
+        // I7.6: opt-in, *last-resort only*. Unlike VICTORY_WAVE_WIDE=1, this never
+        // replaces a translation that already works, including the local-wave
+        // fallback for particle light-atlas programs that has hung the GPU when
+        // forced to use wave-wide barriers. A 64-thread console group may take
+        // the same wave-wide branch as a single unit; `widen` refuses larger
+        // groups where different console waves could take different branches.
+        // The earlier forms (including `VICTORY_WAVE_DEEP_SKIPS=0`) still win.
+        if !wide_on
+            && wave_wide_last_resort_enabled(
+                std::env::var("VICTORY_I76_WAVE_WIDE_LAST_RESORT").ok().as_deref(),
+                std::env::var("VICTORY_WAVE_WIDE").ok().as_deref(),
+            )
+        {
+            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+            let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
+            let bases = [
+                deep.as_ref().map(|f| &f.0),
+                forms[1].1.as_ref().map(|f| &f.0),
+                forms[0].1.as_ref().map(|f| &f.0),
+                Some(p),
+            ];
+            if let Some(base) = bases.into_iter().flatten().next() {
+                let again = widen(c, native, base, why);
+                report("I7.6 wave-wide branches (last resort)", &again);
+                if done(&again) {
+                    return again.map(|(shader, _)| shader);
+                }
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -703,6 +732,27 @@ pub fn emit(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+}
+
+/// Isolated experiment: never enable the wave-wide retry merely by omission
+/// of a switch. A global `VICTORY_WAVE_WIDE=0` explicitly forbids it.
+fn wave_wide_last_resort_enabled(request: Option<&str>, global: Option<&str>) -> bool {
+    request == Some("1") && global != Some("0")
+}
+
+#[cfg(test)]
+mod i76_wave_wide_tests {
+    use super::wave_wide_last_resort_enabled;
+
+    #[test]
+    fn last_resort_is_opt_in_and_respects_global_disable() {
+        assert!(!wave_wide_last_resort_enabled(None, None));
+        assert!(!wave_wide_last_resort_enabled(Some("0"), None));
+        assert!(!wave_wide_last_resort_enabled(Some("true"), None));
+        assert!(wave_wide_last_resort_enabled(Some("1"), None));
+        assert!(wave_wide_last_resort_enabled(Some("1"), Some("1")));
+        assert!(!wave_wide_last_resort_enabled(Some("1"), Some("0")));
+    }
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

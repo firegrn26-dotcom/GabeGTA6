@@ -1,0 +1,52 @@
+name: I7.6 Last-Resort Wave-Wide A/B
+
+on:
+  push:
+    branches: [diag-cp02i-i76-wave-wide-last-resort]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i76:
+    name: Windows shader checks and I7.6 diagnostic ZIP
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test I7.6 opt-in safeguards
+        run: cargo test --locked -p victory-shader --lib last_resort_is_opt_in_and_respects_global_disable -- --nocapture
+      - name: Test all shader translations and wave64 regression cases
+        run: cargo test --locked -p victory-shader --lib
+      - name: Test GPU and offline compute fallback
+        run: cargo test --locked -p victory-gpu --lib
+      - name: Clippy shaders
+        run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
+      - name: Clippy GPU diagnostics
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: PowerShell launcher self-tests (no game)
+        shell: pwsh
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+      - name: Build diagnostic host
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package executable, launchers, and documentation
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I76-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I76-Windows
+          path: GabeGTA6-I76-windows/
