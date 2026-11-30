@@ -63,6 +63,7 @@ param(
     [switch]$MeshPackedReads,
     [switch]$OfflineComputeFallback,
     [switch]$WaveWideLastResort,
+    [switch]$I83LdsPrivate,
     [switch]$PsoInspect,
     [switch]$PsoValidatedRetry,
     [switch]$SendStateRestore,
@@ -120,6 +121,7 @@ function New-Cp02eLaunchOptions {
         [bool]$MeshPackedReads = $false,
         [bool]$OfflineComputeFallback = $false,
         [bool]$WaveWideLastResort = $false,
+        [bool]$I83LdsPrivate = $false,
         [bool]$PsoInspect = $false,
         [bool]$PsoValidatedRetry = $false,
         [bool]$SendStateRestore = $false,
@@ -188,6 +190,7 @@ function New-Cp02eLaunchOptions {
     if ($MeshPackedReads) { $options.More.VICTORY_MESH_PACKED_READS = '1' }
     if ($OfflineComputeFallback) { $options.More.VICTORY_OFFLINE_COMPUTE_FALLBACK = '1' }
     if ($WaveWideLastResort) { $options.More.VICTORY_I76_WAVE_WIDE_LAST_RESORT = '1' }
+    if ($I83LdsPrivate) { $options.More.VICTORY_I83_LDS_PRIVATE = '1' }
     if ($PsoInspect) {
         $options.More.VICTORY_D3D12_DEBUG = '1'
         $options.More.VICTORY_I77_PSO_INSPECT = '1'
@@ -267,6 +270,8 @@ if ($SelfTest) {
     $traceOptions = New-Cp02eLaunchOptions -FastMode $false -BudgetMB 2048 -Census $true -Owners $true -TraceGuard $true -TargetExe 'X:\fixture.exe' -Seconds 60 -DiagnosticsDir 'X:\logs'
     $faultsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -TargetExe 'X:\fixture.exe' -Seconds 180 -DiagnosticsDir 'X:\logs'
     $gpuBaseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
+    $i83BaseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -OfflineComputeFallback $true -MeshOutputMB 512 -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $i83Options = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -OfflineComputeFallback $true -I83LdsPrivate $true -MeshOutputMB 512 -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $gpuSpansOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardSpans $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $gpuHotspotsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
     $gpuMeshOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 90 -DiagnosticsDir 'X:\logs'
@@ -299,6 +304,13 @@ if ($SelfTest) {
     $pixAutoOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -PixGpuCapturerDll $pixGpuCapturerFixture -PixAutoAfterSeconds 60 -PixAutoFramePath $pixAutoFrameFixture -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $longOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 240 -DiagnosticsDir 'X:\logs'
     $expectedMinFreeGB = 500.0 / 1024.0
+    if ($i83BaseOptions.More.ContainsKey('VICTORY_I83_LDS_PRIVATE') -or
+        $i83Options.More.VICTORY_I83_LDS_PRIVATE -ne '1' -or
+        $i83Options.More.Count -ne ($i83BaseOptions.More.Count + 1) -or
+        $i83Options.MinFreeGB -ne $i83BaseOptions.MinFreeGB -or
+        $i83Options.GuardPollSeconds -ne 1) {
+        throw 'I8.3 must be an opt-in single-variable shader experiment with the same 500 MiB/1 s guard.'
+    }
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
             $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $meshWaveOptions, $packedReadsOptions, $offlineFallbackOptions, $waveWideOptions, $i77InspectOptions, $i77RetryOptions, $i78RestoreOptions, $workOptions, $commandsOptions, $denseOptions, $targetOptions, $controlOptions, $nullBaseOptions, $nullControlOptions, $sharedReadBaseOptions, $sharedReadOptions, $pixBaseOptions, $pixOptions, $pixAutoOptions, $longOptions)) {
@@ -921,6 +933,9 @@ if ($Run -and $OfflineComputeFallback -and (-not $MeshBatchArgs -or -not $DredFa
 if ($Run -and $WaveWideLastResort -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshWorkCensus -or $MeshCommands)) {
     throw 'I7.6 -WaveWideLastResort requires the unchanged I7.5 baseline and no other GPU experiment.'
 }
+if ($Run -and $I83LdsPrivate -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $WaveWideLastResort -or $PsoInspect -or $PsoValidatedRetry -or $SendStateRestore -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshWorkCensus -or $MeshCommands)) {
+    throw 'I8.3 -I83LdsPrivate needs the I7.8 Safe 120-second baseline and cannot combine with other GPU experiments.'
+}
 if ($Run -and $PsoValidatedRetry -and -not $PsoInspect) {
     throw 'I7.7 -PsoValidatedRetry requires -PsoInspect.'
 }
@@ -1077,6 +1092,7 @@ if ($MeshParallelArgs) { $mode += ' + I7.1 parallel batched argument generator' 
 if ($MeshPackedReads) { $mode += ' + I7.2 packed mesh vertex reads' }
 if ($OfflineComputeFallback) { $mode += ' + I7.5 offline compute cache fallback' }
 if ($WaveWideLastResort) { $mode += ' + I7.6 wave-wide last-resort shader fallback' }
+if ($I83LdsPrivate) { $mode += ' + I8.3 opt-in conservative per-lane LDS fallback' }
 if ($PsoInspect) { $mode += ' + I7.7 D3D12 debug and PSO inspection (not a benchmark)' }
 if ($PsoValidatedRetry) { $mode += ' + I7.7 validator-signed retry of three compute PSOs' }
 if ($SendStateRestore) { $mode += ' + I7.8 copy-destination state restoration' }
@@ -1100,7 +1116,7 @@ $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
     -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -MeshParallelArgs ([bool]$MeshParallelArgs) -MeshPackedReads ([bool]$MeshPackedReads) -OfflineComputeFallback ([bool]$OfflineComputeFallback) -WaveWideLastResort ([bool]$WaveWideLastResort) -PsoInspect ([bool]$PsoInspect) -PsoValidatedRetry ([bool]$PsoValidatedRetry) -SendStateRestore ([bool]$SendStateRestore) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
-    -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
+    -I83LdsPrivate ([bool]$I83LdsPrivate) -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
 Write-Host "CP-02E finished. Keep the files in $LogDir for our analysis; do not upload game assets."

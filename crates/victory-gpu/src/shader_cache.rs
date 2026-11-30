@@ -115,6 +115,9 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
+            // I8.3 changes emitted DXIL on wave32 hosts; never reuse an
+            // I7.8 cached WaveSize(64) program for the opted-in retry.
+            "VICTORY_I83_LDS_PRIVATE",
             "VICTORY_LDS_FLAGS",
             "VICTORY_F16_NEAREST",
             "VICTORY_HELPER_OWN",

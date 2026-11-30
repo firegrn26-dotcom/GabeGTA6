@@ -1,0 +1,50 @@
+name: I8.3 Wave32 Lane-Private LDS
+
+on:
+  push:
+    branches: [diag-cp02i-i83-aligned-wave32]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i83:
+    name: Windows shader correctness and I8.3 A/B bundle
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test shader translations, including I8.3 synthetic LDS cases
+        run: cargo test --locked -p victory-shader --lib
+      - name: Test host state and shader cache safeguards
+        run: cargo test --locked -p victory-gpu --lib
+      - name: Clippy shaders
+        run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
+      - name: Clippy GPU diagnostics
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: PowerShell 5.1 launcher self-tests (no game)
+        shell: powershell
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+      - name: Build diagnostic host
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: powershell
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package host and scripts (never game files)
+        shell: powershell
+        run: |
+          $out = 'GabeGTA6-I83-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I83-Windows
+          path: GabeGTA6-I83-windows/

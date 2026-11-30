@@ -28,6 +28,7 @@ param(
     [switch]$MeshPackedReads,
     [switch]$OfflineComputeFallback,
     [switch]$WaveWideLastResort,
+    [switch]$I83LdsPrivate,
     [switch]$PsoInspect,
     [switch]$PsoValidatedRetry,
     [switch]$SendStateRestore,
@@ -44,6 +45,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
+    if ($I83LdsPrivate) { throw 'I8.3 cannot be enabled during SelfTest.' }
     if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $PixCapture -or $PixDllPath -or $PixAutoAfterSeconds -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $OfflineComputeFallback -or $WaveWideLastResort -or $PsoInspect -or $PsoValidatedRetry -or $SendStateRestore -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
@@ -110,6 +112,9 @@ if ($OfflineComputeFallback -and (-not $MeshBatchArgs -or -not $DredFaults -or $
 }
 if ($WaveWideLastResort -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $Wpr -or $PixCapture -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshBatchCountGate -or $MeshCountGate -or $MeshWorkCensus -or $MeshCommands -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $Performance)) {
     throw 'I7.6 -WaveWideLastResort requires the I7.5 Safe 120-second baseline and no other experiment.'
+}
+if ($I83LdsPrivate -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $WaveWideLastResort -or $PsoInspect -or $PsoValidatedRetry -or $SendStateRestore -or $Wpr -or $PixCapture -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshWorkCensus -or $MeshCommands)) {
+    throw 'I8.3 -I83LdsPrivate requires Safe 120 seconds, DRED faults-only, I5.8 mesh batch and 512 MiB, without other GPU experiments.'
 }
 if ($PsoValidatedRetry -and -not $PsoInspect) {
     throw 'I7.7 -PsoValidatedRetry requires -PsoInspect.'
@@ -205,6 +210,7 @@ try {
     Write-Host "I7.2 packed mesh vertex reads: $(if ($MeshPackedReads) { 'ON (masked vector loads; experimental)' } else { 'off (scalar reference)' })"
     Write-Host "I7.5 offline compute PSO fallback: $(if ($OfflineComputeFallback) { 'ON (0x218 E_NOTIMPL; ask game to use ordinary compute create)' } else { 'off (native FSPX reference)' })"
     Write-Host "I7.6 wave-wide last resort: $(if ($WaveWideLastResort) { 'ON (experimental; risk of GPU hang/device loss)' } else { 'off (reference)' })"
+    Write-Host "I8.3 lane-private LDS wave32 retry: $(if ($I83LdsPrivate) { 'ON (experimental, potentially different shader output)' } else { 'off (I7.8 reference)' })"
     Write-Host "I7.7 PSO/D3D12 debug inspection: $(if ($PsoInspect) { 'ON (diagnostic, not an FPS benchmark)' } else { 'off' })"
     Write-Host "I7.7 validator-signed PSO retry (three known hashes): $(if ($PsoValidatedRetry) { 'ON (experimental)' } else { 'off' })"
     Write-Host "I7.8 restore COPY_DEST states after GPU uploads: $(if ($SendStateRestore) { 'ON (experimental)' } else { 'off (reference)' })"
@@ -245,6 +251,7 @@ try {
     if ($MeshPackedReads) { $launch.MeshPackedReads = $true }
     if ($OfflineComputeFallback) { $launch.OfflineComputeFallback = $true }
     if ($WaveWideLastResort) { $launch.WaveWideLastResort = $true }
+    if ($I83LdsPrivate) { $launch.I83LdsPrivate = $true }
     if ($PsoInspect) { $launch.PsoInspect = $true }
     if ($PsoValidatedRetry) { $launch.PsoValidatedRetry = $true }
     if ($SendStateRestore) { $launch.SendStateRestore = $true }

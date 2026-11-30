@@ -1100,6 +1100,105 @@ fn meeting_mode() -> u32 {
 /// barrier as before. What that cannot order is a write and a read inside one region (blocks
 /// joined without an all-lane block between them): refused.
 /// shortcut: two writes in one region are taken not to hit the same dword from both halves.
+/// A bounded I8.3 experiment based on fxceless/victory-fork #158: some LDS
+/// addresses are derived from the calling lane's registers, without a read
+/// from another lane or from memory. Such programs may not need the extra
+/// barrier that makes divergent wave64 groups impossible on a wave32 host.
+///
+/// This is deliberately conservative, and not a proof of disjoint addresses:
+/// two lanes can compute the same address. It must remain opt-in until the
+/// translated programs and their rendered outputs are checked on Pascal.
+fn i83_lds_private_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("VICTORY_I83_LDS_PRIVATE").is_some_and(|v| v == "1");
+        if enabled {
+            eprintln!("I83-LDS-PRIVATE enabled (experimental wave32 translation; render output not yet verified)");
+        }
+        enabled
+    })
+}
+
+fn i83_lds_lane_private(p: &crate::ir::Program) -> bool {
+    use crate::ir::{Reg, Value};
+
+    let mut defs: HashMap<Value, &Inst> = HashMap::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            for &(_, value) in &inst.writes {
+                defs.insert(value, inst);
+            }
+        }
+    }
+    let inputs: HashMap<Value, Reg> = p.inputs.iter().map(|&(r, v)| (v, r)).collect();
+    // Bits: 1 = per-lane input; 2 = scalar input; 4 = unknown or cyclic.
+    fn origins(
+        value: Value,
+        defs: &HashMap<Value, &Inst>,
+        inputs: &HashMap<Value, Reg>,
+        seen: &mut HashSet<Value>,
+    ) -> u8 {
+        if !seen.insert(value) {
+            return 4;
+        }
+        if let Some(reg) = inputs.get(&value) {
+            return if matches!(reg, Reg::V(_)) { 1 } else { 2 };
+        }
+        let Some(inst) = defs.get(&value) else { return 4 };
+        let name = inst.name();
+        if matches!(inst.fields, Fields::Buffer { .. } | Fields::Smem { .. } | Fields::Flat { .. })
+            || matches!(inst.fields, Fields::Ds { .. })
+            || name.starts_with("v_readlane")
+            || name.starts_with("v_readfirstlane")
+            || name.starts_with("ds_permute")
+            || name.starts_with("ds_bpermute")
+            || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
+        {
+            return 4;
+        }
+        let mut result = 2;
+        for &(reg, source) in &inst.reads {
+            if matches!(reg, Reg::Scc | Reg::S(106..=107) | Reg::S(126..=127)) {
+                continue;
+            }
+            result |= origins(source, defs, inputs, seen);
+        }
+        result
+    }
+
+    let mut addresses = 0;
+    for block in &p.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            let Fields::Ds { addr, gds, .. } = &inst.fields else { continue };
+            if name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            if *gds || !(name.starts_with("ds_read") || name.starts_with("ds_write")) {
+                return false;
+            }
+            let Some(Operand::Vector { reg, dwords }) = *addr else { return false };
+            let values: Vec<Value> = inst.reads.iter()
+                .filter(|&(r, _)| *r == Reg::V(reg))
+                .map(|&(_, v)| v)
+                .take(dwords as usize)
+                .collect();
+            if values.len() != dwords as usize || values.is_empty() {
+                return false;
+            }
+            for value in values {
+                let mut seen = HashSet::new();
+                let origin = origins(value, &defs, &inputs, &mut seen);
+                if origin & 1 == 0 || origin & 4 != 0 {
+                    return false;
+                }
+            }
+            addresses += 1;
+        }
+    }
+    addresses > 0
+}
+
 fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option<Vec<(bool, bool)>> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
@@ -1994,9 +2093,21 @@ impl<'a> Lower<'a> {
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
+                        let mut i83_private = false;
                         if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
                             lds_meet = Some((all.clone(), meet));
                             lds_ok = true;
+                        }
+                        // Only the programs refused by the existing exact
+                        // barrier/meeting logic may use this new path. Do not
+                        // change shaders I7.8 already translated successfully.
+                        if !lds_ok
+                            && i83_lds_private_enabled()
+                            && i83_lds_lane_private(p)
+                        {
+                            i83_private = true;
+                            lds_ok = true;
+                            eprintln!("I83-LDS-PRIVATE candidate: group={group}, lds_dwords={}", s.lds_dwords);
                         }
                         if !lds_ok {
                             // (the blocks whose LDS accesses not every lane runs: with the
@@ -2009,7 +2120,7 @@ impl<'a> Lower<'a> {
                         }
                         if lds_ok {
                             wave = 32;
-                            split_lds = s.lds_dwords > 0 && group > 32;
+                            split_lds = s.lds_dwords > 0 && group > 32 && !i83_private;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
@@ -13746,6 +13857,35 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn i83_private_lds_requires_lane_derived_address() {
+        let decode = |words: &[u32]| {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            ir::build(&code, true, 16).expect("synthetic wave64 IR")
+        };
+        // A compute lane uses its incoming v0 as the LDS byte address.
+        let lane = decode(&[0xD834_0000, 0x0000_0100, S_ENDPGM]);
+        assert!(super::i83_lds_lane_private(&lane));
+
+        // Every lane is forced to write at address zero: provenance alone
+        // does not make the access private, and this one must be refused.
+        let shared = decode(&[
+            0x7E00_0280, // v_mov_b32 v0, 0
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ]);
+        assert!(!super::i83_lds_lane_private(&shared));
+
+        // A second LDS access derives its address from the first LDS read.
+        // That dependency cannot be proven independent across half-waves.
+        let dependent = decode(&[
+            0xD8D8_0000, 0x0000_0000, // ds_read_b32 v0, v0
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            S_ENDPGM,
+        ]);
+        assert!(!super::i83_lds_lane_private(&dependent));
+    }
 
     #[test]
     fn shifted_thread_ids_are_uniform_only_when_every_lane_agrees() {
