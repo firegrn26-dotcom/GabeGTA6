@@ -206,7 +206,7 @@ impl I84Remap {
     /// Called under the same `Made` lock as the descriptor write, *before*
     /// choosing a physical slot or writing the descriptor.
     fn rewritten(&self, index: u32) {
-        if !self.recycle_cleared || index < self.identity_until {
+        if !self.recycle_cleared || (index > 0 && index < self.identity_until) {
             return;
         }
         if let (Some(version), Some(pending)) = (self.versions.get(index as usize), self.pending.get(index as usize)) {
@@ -220,7 +220,7 @@ impl I84Remap {
     /// when `reclaim` may actually return the physical slot.
     fn cleared(&self, index: u32) -> Option<(u32, u32)> {
         use std::sync::atomic::Ordering::{AcqRel, Release};
-        if !self.recycle_cleared || index < self.identity_until {
+        if !self.recycle_cleared || (index > 0 && index < self.identity_until) {
             return None;
         }
         let pending = self.pending.get(index as usize)?;
@@ -5694,6 +5694,36 @@ mod tests {
         let (physical, version) = remap.cleared(4).expect("can retire again after rewrite");
         assert!(remap.reclaim(4, physical, version));
         assert_eq!(remap.existing(4), None);
+    }
+
+    #[test]
+    fn i88_title_index_zero_can_return_its_sparse_physical_slot() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire};
+        let null = 63;
+        let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
+        let remap = I84Remap {
+            assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            next: AtomicU32::new(0),
+            recycled: Mutex::new(Vec::new()),
+            versions: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            pending: (0..16).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            recycle_cleared: true,
+            cleared: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            pool: 1,
+            static_at: 4,
+            identity_until: 4,
+            dynamic_at: 5,
+            spill: 62,
+            null,
+            map: map.as_ptr() as usize,
+        };
+        assert_eq!(remap.title_slot(0), 4, "slot zero must not alias the physical map at zero");
+        let (physical, version) = remap.cleared(0).expect("source slot zero is not in the identity region");
+        assert!(remap.reclaim(0, physical, version));
+        assert_eq!(map[0].load(Acquire), null);
+        assert_eq!(remap.title_slot(5), 4);
     }
 
     #[test]
