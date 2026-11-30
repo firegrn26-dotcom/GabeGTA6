@@ -20,6 +20,10 @@ On several other NVIDIA 32-lane cards, a narrow *last-resort* wave-wide retry
 created `369cbe906ea72764` after ordinary forms had failed. The upstream
 patch and its tests/discussion are:
 
+This is **not** a GTX 1080 Ti result: Pascal has not been tested with this
+change. Successful pipeline creation does not prove the shader's output is
+correct or that the prologue's frame time will improve.
+
 - https://github.com/DexNom/VIctory/pull/40
 - https://github.com/fxceless/victory-fork/issues/75
 - https://github.com/fxceless/victory-fork/pull/500 (different LDS-address
