@@ -8,7 +8,18 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use super::{PIPELINE_IIDS, shader};
-use crate::object::{self, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, Iid, This};
+use crate::object::{self, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HRESULT, Iid, This};
+use std::ffi::OsStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// I7.5 A/B: an offline FSPX cache hit can bypass the title's ordinary
+// CreateComputePipelineState fallback, which handles several native programs
+// more successfully. This is opt-in and does NOT change the default ABI.
+static OFFLINE_FALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+fn offline_fallback_enabled(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
 
 const MAX_PAIR: u64 = 16 << 20;
 // Four individually valid pairs may otherwise allocate 64 MiB, then copy
@@ -162,6 +173,18 @@ pub(crate) extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let fallback = offline_fallback_enabled(
+        std::env::var_os("VICTORY_OFFLINE_COMPUTE_FALLBACK").as_deref(),
+    );
+    create_with_mode(desc, iid, out, fallback)
+}
+
+fn create_with_mode(
+    desc: *const ComputeDesc,
+    iid: *const Iid,
+    out: *mut This,
+    fallback: bool,
+) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
@@ -175,6 +198,17 @@ pub(crate) extern "system" fn create(
     }
     if desc.is_null() {
         return E_INVALIDARG;
+    }
+    if fallback {
+        // E_NOTIMPL means "offline cache miss" to the title. Do not read
+        // untrusted descriptor pointers or return an unusable S_OK pipeline.
+        // The game can subsequently create the compute PSO from its standard
+        // container via the already implemented device path.
+        let count = OFFLINE_FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            tracing::info!(count, "I7.5 offline compute PSO fallback requested (0x218 E_NOTIMPL)");
+        }
+        return E_NOTIMPL;
     }
     // Read the fixed-size header safely on Windows; this is essential when
     // a corrupted game pointer reaches this experimental ABI handler.
@@ -267,6 +301,32 @@ mod tests {
 
     type Create = extern "system" fn(This, *const ComputeDesc, *const Iid, *mut This) -> HRESULT;
     type Release = extern "system" fn(This) -> u32;
+
+    #[test]
+    fn offline_compute_fallback_is_opt_in_only() {
+        assert!(!offline_fallback_enabled(None));
+        assert!(!offline_fallback_enabled(Some(OsStr::new(""))));
+        assert!(!offline_fallback_enabled(Some(OsStr::new("0"))));
+        assert!(!offline_fallback_enabled(Some(OsStr::new("true"))));
+        assert!(offline_fallback_enabled(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn offline_compute_fallback_preserves_com_failure_contract() {
+        let device = crate::device::device();
+        // The opt-in path must not dereference the untrusted descriptor.
+        let descriptor = std::ptr::dangling::<ComputeDesc>();
+        let mut result = device;
+        assert_eq!(create_with_mode(descriptor, &PIPELINE_IIDS[0], &mut result, true), E_NOTIMPL);
+        assert!(result.is_null());
+        let mut result = device;
+        assert_eq!(create_with_mode(descriptor, &[0; 16], &mut result, true), E_NOINTERFACE);
+        assert!(result.is_null());
+        assert_eq!(create_with_mode(descriptor, &PIPELINE_IIDS[0], std::ptr::null_mut(), true), E_POINTER);
+        let mut result = device;
+        assert_eq!(create_with_mode(std::ptr::null(), &PIPELINE_IIDS[0], &mut result, true), E_INVALIDARG);
+        assert!(result.is_null());
+    }
 
     #[test]
     fn compute_slot_accepts_valid_program_and_reuses_cache() {

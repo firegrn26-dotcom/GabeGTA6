@@ -1,0 +1,50 @@
+name: I7.5 Offline Compute PSO Fallback A/B
+
+on:
+  push:
+    branches: [diag-cp02i-i75-offline-compute-fallback]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i75:
+    name: Windows compute fallback tests and I7.5 diagnostic ZIP
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test COM offline-compute fallback and existing GPU ABI
+        run: cargo test --locked -p victory-gpu --lib pipeline::deserialize_compute -- --nocapture --test-threads=1
+      - name: Test full GPU translation and COM suite
+        run: cargo test --locked -p victory-gpu --lib
+      - name: Test shader translation suite
+        run: cargo test --locked -p victory-shader --lib
+      - name: Check GPU code and diagnostics
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: Validate non-admin bounded launchers without game assets
+        shell: pwsh
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+      - name: Build diagnostic host
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package executable, scripts, documentation
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I75-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I75-Windows
+          path: GabeGTA6-I75-windows/

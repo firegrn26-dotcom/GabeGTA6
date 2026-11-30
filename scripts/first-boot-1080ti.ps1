@@ -61,6 +61,7 @@ param(
     [switch]$MeshWave,
     [switch]$MeshParallelArgs,
     [switch]$MeshPackedReads,
+    [switch]$OfflineComputeFallback,
     [switch]$MeshWorkCensus,
     [switch]$MeshCommands,
     [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
@@ -113,6 +114,7 @@ function New-Cp02eLaunchOptions {
         [bool]$MeshWave = $false,
         [bool]$MeshParallelArgs = $false,
         [bool]$MeshPackedReads = $false,
+        [bool]$OfflineComputeFallback = $false,
         [bool]$WorkCensus = $false,
         [bool]$MeshCommands = $false,
         [int]$MeshOutputMB = 64,
@@ -176,6 +178,7 @@ function New-Cp02eLaunchOptions {
     if ($MeshWave) { $options.More.VICTORY_MESH_WAVE = '1' }
     if ($MeshParallelArgs) { $options.More.VICTORY_MESH_PARALLEL_ARGS = '1' }
     if ($MeshPackedReads) { $options.More.VICTORY_MESH_PACKED_READS = '1' }
+    if ($OfflineComputeFallback) { $options.More.VICTORY_OFFLINE_COMPUTE_FALLBACK = '1' }
     if ($WorkCensus) {
         $options.More.VICTORY_MESH_WORK_CENSUS = '1'
         $options.More.VICTORY_PROLOGUE_MARKERS = '1'
@@ -260,6 +263,7 @@ if ($SelfTest) {
     $meshWaveOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshWave $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $parallelArgsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshParallelArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $packedReadsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshPackedReads $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $offlineFallbackOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -OfflineComputeFallback $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $workOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -WorkCensus $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $commandsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -MeshCommands $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $denseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -GpuSampleEvery 4 -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
@@ -426,6 +430,19 @@ if ($SelfTest) {
     foreach ($key in $batchOptions.More.Keys) {
         if ($packedReadsOptions.More[$key] -ne $batchOptions.More[$key]) {
             throw "I7.2 packed mesh reads unexpectedly changed $key"
+        }
+    }
+    if ($offlineFallbackOptions.More.VICTORY_OFFLINE_COMPUTE_FALLBACK -ne '1' -or
+        $batchOptions.More.ContainsKey('VICTORY_OFFLINE_COMPUTE_FALLBACK') -or
+        $offlineFallbackOptions.More.Count -ne ($batchOptions.More.Count + 1) -or
+        $offlineFallbackOptions.MaxSeconds -ne $batchOptions.MaxSeconds -or
+        $offlineFallbackOptions.MinFreeGB -ne $batchOptions.MinFreeGB -or
+        $offlineFallbackOptions.GuardPollSeconds -ne $batchOptions.GuardPollSeconds) {
+        throw 'I7.5 offline compute cache bypass must differ from I5.8 by exactly one flag and retain the RAM guard.'
+    }
+    foreach ($key in $batchOptions.More.Keys) {
+        if ($offlineFallbackOptions.More[$key] -ne $batchOptions.More[$key]) {
+            throw "I7.5 offline compute fallback unexpectedly changed $key"
         }
     }
     if ($workOptions.MaxSeconds -ne 120 -or $workOptions.MinFreeGB -ne $expectedMinFreeGB -or
@@ -733,6 +750,7 @@ $metadata = @(
     "I7.0 multi-indirect mesh wave: $([bool]$MeshWave)",
     "I7.1 parallel batched mesh argument generator: $([bool]$MeshParallelArgs)",
     "I7.2 packed vertex reads in mesh emulation: $([bool]$MeshPackedReads)",
+    "I7.5 offline compute PSO fallback: $([bool]$OfflineComputeFallback)",
     "I5.9 GPU mesh work census and F9/F10 markers: $([bool]$MeshWorkCensus)",
     "I6.1 emitted mesh command census, automatic fingerprints, no markers: $([bool]$MeshCommands)",
     'I4.6 free-RAM watchdog limit (MiB): 500',
@@ -827,6 +845,9 @@ if ($Run -and $MeshParallelArgs -and (-not $MeshBatchArgs -or -not $DredFaults -
 }
 if ($Run -and $MeshPackedReads -and (-not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshArgsSharedRead -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshWorkCensus -or $MeshCommands)) {
     throw 'I7.2 -MeshPackedReads requires 120-second Safe + DRED faults-only + I5.8 512-MiB mesh with no other GPU experiments.'
+}
+if ($Run -and $OfflineComputeFallback -and (-not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshArgsSharedRead -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshWorkCensus -or $MeshCommands -or $TargetComputeHash)) {
+    throw 'I7.5 -OfflineComputeFallback requires 120-second Safe + DRED faults-only + I5.8 512-MiB mesh without other GPU experiments.'
 }
 if ($Run -and $MeshWorkCensus -and (-not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases)) {
     throw '-MeshWorkCensus requires Safe + -DredFaults without GPU timestamp, WPR or Performance experiments.'
@@ -973,6 +994,7 @@ if ($MeshBatchCountGate) { $mode += ' + I6.0 batched zero-work count gate' }
 if ($MeshWave) { $mode += ' + I7.0 multi-indirect mesh wave' }
 if ($MeshParallelArgs) { $mode += ' + I7.1 parallel batched argument generator' }
 if ($MeshPackedReads) { $mode += ' + I7.2 packed mesh vertex reads' }
+if ($OfflineComputeFallback) { $mode += ' + I7.5 offline compute cache fallback' }
 if ($MeshWorkCensus) { $mode += ' + I5.9 GPU work census + manual prologue markers' }
 if ($MeshCommands) { $mode += ' + I6.1 emitted mesh command census + automatic frame fingerprints' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
@@ -992,7 +1014,7 @@ $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -MeshParallelArgs ([bool]$MeshParallelArgs) -MeshPackedReads ([bool]$MeshPackedReads) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -MeshParallelArgs ([bool]$MeshParallelArgs) -MeshPackedReads ([bool]$MeshPackedReads) -OfflineComputeFallback ([bool]$OfflineComputeFallback) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
