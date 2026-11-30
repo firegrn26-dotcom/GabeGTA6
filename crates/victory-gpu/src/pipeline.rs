@@ -527,12 +527,34 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// I8.9: one narrow, reversible experiment. NVIDIA reports of the prologue
+/// device hang identified the wind-field compute pass below; on our Pascal
+/// I8.6/I8.8 runs its first bind precedes the GPU loss by about 9 seconds.
+/// Keep every other title PSO, the I8.7 picture and the I8.8 remap as-is.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn configured_skip_hashes(value: &str, skip_wind: bool) -> Vec<String> {
+    const WIND_COMPUTE: &str = "00167d58cc5a78d7";
+    let mut hashes = parse_skip_hashes(value);
+    if skip_wind && !hashes.iter().any(|hash| hash == WIND_COMPUTE) {
+        hashes.push(WIND_COMPUTE.to_owned());
+    }
+    hashes
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        // The PowerShell launcher strips inherited VICTORY_* variables;
+        // a project-prefixed opt-in survives and is never enabled in I7.8.
+        let skip_wind = std::env::var("GABEGTA6_I89_SKIP_WIND_COMPUTE")
+            .is_ok_and(|value| value.trim() == "1");
+        if skip_wind {
+            tracing::warn!(hash = "00167d58cc5a78d7",
+                "I8.9 WindNew compute pass intentionally skipped (NVIDIA hang isolation; graphics effect unproven)");
+        }
+        configured_skip_hashes(&value, skip_wind)
     });
     if hashes.is_empty() {
         return None;
@@ -841,6 +863,19 @@ mod tests {
         assert_eq!(
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
+        );
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn i89_wind_is_opt_in_and_does_not_skip_other_pipelines() {
+        let wind = "00167d58cc5a78d7";
+        assert!(super::configured_skip_hashes("", false).is_empty());
+        assert_eq!(super::configured_skip_hashes("", true), [wind]);
+        assert_eq!(super::configured_skip_hashes(wind, true), [wind]);
+        assert_eq!(
+            super::configured_skip_hashes("0123456789abcdef", true),
+            ["0123456789abcdef", wind]
         );
     }
 
