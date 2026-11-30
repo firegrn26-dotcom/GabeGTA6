@@ -63,6 +63,8 @@ param(
     [switch]$MeshPackedReads,
     [switch]$OfflineComputeFallback,
     [switch]$WaveWideLastResort,
+    [switch]$PsoInspect,
+    [switch]$PsoValidatedRetry,
     [switch]$MeshWorkCensus,
     [switch]$MeshCommands,
     [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
@@ -117,6 +119,8 @@ function New-Cp02eLaunchOptions {
         [bool]$MeshPackedReads = $false,
         [bool]$OfflineComputeFallback = $false,
         [bool]$WaveWideLastResort = $false,
+        [bool]$PsoInspect = $false,
+        [bool]$PsoValidatedRetry = $false,
         [bool]$WorkCensus = $false,
         [bool]$MeshCommands = $false,
         [int]$MeshOutputMB = 64,
@@ -182,6 +186,11 @@ function New-Cp02eLaunchOptions {
     if ($MeshPackedReads) { $options.More.VICTORY_MESH_PACKED_READS = '1' }
     if ($OfflineComputeFallback) { $options.More.VICTORY_OFFLINE_COMPUTE_FALLBACK = '1' }
     if ($WaveWideLastResort) { $options.More.VICTORY_I76_WAVE_WIDE_LAST_RESORT = '1' }
+    if ($PsoInspect) {
+        $options.More.VICTORY_D3D12_DEBUG = '1'
+        $options.More.VICTORY_I77_PSO_INSPECT = '1'
+    }
+    if ($PsoValidatedRetry) { $options.More.VICTORY_I77_VALIDATED_PSO_RETRY = '1' }
     if ($WorkCensus) {
         $options.More.VICTORY_MESH_WORK_CENSUS = '1'
         $options.More.VICTORY_PROLOGUE_MARKERS = '1'
@@ -268,6 +277,8 @@ if ($SelfTest) {
     $packedReadsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshPackedReads $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $offlineFallbackOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -OfflineComputeFallback $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $waveWideOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -OfflineComputeFallback $true -WaveWideLastResort $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $i77InspectOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -OfflineComputeFallback $true -PsoInspect $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $i77RetryOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -OfflineComputeFallback $true -PsoInspect $true -PsoValidatedRetry $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $workOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -WorkCensus $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $commandsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -MeshCommands $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $denseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -GpuSampleEvery 4 -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
@@ -286,7 +297,7 @@ if ($SelfTest) {
     $expectedMinFreeGB = 500.0 / 1024.0
     foreach ($options in @($safeOptions, $fastOptions, $gridOptions, $budgetOptions,
             $censusOptions, $policyOptions, $coverOptions, $ownerOptions,
-            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $meshWaveOptions, $packedReadsOptions, $offlineFallbackOptions, $waveWideOptions, $workOptions, $commandsOptions, $denseOptions, $targetOptions, $controlOptions, $nullBaseOptions, $nullControlOptions, $sharedReadBaseOptions, $sharedReadOptions, $pixBaseOptions, $pixOptions, $pixAutoOptions, $longOptions)) {
+            $pressureOptions, $heapOptions, $traceOptions, $gpuBaseOptions, $gpuSpansOptions, $gpuHotspotsOptions, $gpuMeshOptions, $longMeshOptions, $gateOptions, $meshOutputOptions, $batchOptions, $meshWaveOptions, $packedReadsOptions, $offlineFallbackOptions, $waveWideOptions, $i77InspectOptions, $i77RetryOptions, $workOptions, $commandsOptions, $denseOptions, $targetOptions, $controlOptions, $nullBaseOptions, $nullControlOptions, $sharedReadBaseOptions, $sharedReadOptions, $pixBaseOptions, $pixOptions, $pixAutoOptions, $longOptions)) {
         if ([math]::Abs($options.MinFreeGB - $expectedMinFreeGB) -gt 0.0000001 -or
             $options.GuardPollSeconds -ne 1) {
             throw 'CP-02I I4.6 all bounded first-boot test profiles must use exactly 500 MiB and 1-second polling.'
@@ -460,6 +471,26 @@ if ($SelfTest) {
     foreach ($key in $offlineFallbackOptions.More.Keys) {
         if ($waveWideOptions.More[$key] -ne $offlineFallbackOptions.More[$key]) {
             throw "I7.6 wave-wide last-resort unexpectedly changed $key"
+        }
+    }
+    if ($i77InspectOptions.More.VICTORY_D3D12_DEBUG -ne '1' -or
+        $i77InspectOptions.More.VICTORY_I77_PSO_INSPECT -ne '1' -or
+        $offlineFallbackOptions.More.ContainsKey('VICTORY_D3D12_DEBUG') -or
+        $offlineFallbackOptions.More.ContainsKey('VICTORY_I77_PSO_INSPECT') -or
+        $i77InspectOptions.More.Count -ne ($offlineFallbackOptions.More.Count + 2) -or
+        $i77RetryOptions.More.VICTORY_I77_VALIDATED_PSO_RETRY -ne '1' -or
+        $i77RetryOptions.More.Count -ne ($i77InspectOptions.More.Count + 1) -or
+        $i77InspectOptions.More.ContainsKey('VICTORY_I77_VALIDATED_PSO_RETRY')) {
+        throw 'I7.7 PSO inspection and validator retry must be separate opt-in variables.'
+    }
+    foreach ($key in $offlineFallbackOptions.More.Keys) {
+        if ($i77InspectOptions.More[$key] -ne $offlineFallbackOptions.More[$key]) {
+            throw "I7.7 PSO inspection unexpectedly changed $key"
+        }
+    }
+    foreach ($key in $i77InspectOptions.More.Keys) {
+        if ($i77RetryOptions.More[$key] -ne $i77InspectOptions.More[$key]) {
+            throw "I7.7 PSO validator retry unexpectedly changed $key"
         }
     }
     if ($workOptions.MaxSeconds -ne 120 -or $workOptions.MinFreeGB -ne $expectedMinFreeGB -or
@@ -769,6 +800,8 @@ $metadata = @(
     "I7.2 packed vertex reads in mesh emulation: $([bool]$MeshPackedReads)",
     "I7.5 offline compute PSO fallback: $([bool]$OfflineComputeFallback)",
     "I7.6 wave-wide last-resort shader fallback: $([bool]$WaveWideLastResort)",
+    "I7.7 D3D12 debug and targeted PSO inspection: $([bool]$PsoInspect)",
+    "I7.7 validator-signed PSO retry: $([bool]$PsoValidatedRetry)",
     "I5.9 GPU mesh work census and F9/F10 markers: $([bool]$MeshWorkCensus)",
     "I6.1 emitted mesh command census, automatic fingerprints, no markers: $([bool]$MeshCommands)",
     'I4.6 free-RAM watchdog limit (MiB): 500',
@@ -869,6 +902,12 @@ if ($Run -and $OfflineComputeFallback -and (-not $MeshBatchArgs -or -not $DredFa
 }
 if ($Run -and $WaveWideLastResort -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshWorkCensus -or $MeshCommands)) {
     throw 'I7.6 -WaveWideLastResort requires the unchanged I7.5 baseline and no other GPU experiment.'
+}
+if ($Run -and $PsoValidatedRetry -and -not $PsoInspect) {
+    throw 'I7.7 -PsoValidatedRetry requires -PsoInspect.'
+}
+if ($Run -and $PsoInspect -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $WaveWideLastResort -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshWorkCensus -or $MeshCommands)) {
+    throw 'I7.7 PSO inspection requires the I7.5 Safe 120-second reference and no other GPU experiment.'
 }
 if ($Run -and $MeshWorkCensus -and (-not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases)) {
     throw '-MeshWorkCensus requires Safe + -DredFaults without GPU timestamp, WPR or Performance experiments.'
@@ -1017,6 +1056,8 @@ if ($MeshParallelArgs) { $mode += ' + I7.1 parallel batched argument generator' 
 if ($MeshPackedReads) { $mode += ' + I7.2 packed mesh vertex reads' }
 if ($OfflineComputeFallback) { $mode += ' + I7.5 offline compute cache fallback' }
 if ($WaveWideLastResort) { $mode += ' + I7.6 wave-wide last-resort shader fallback' }
+if ($PsoInspect) { $mode += ' + I7.7 D3D12 debug and PSO inspection (not a benchmark)' }
+if ($PsoValidatedRetry) { $mode += ' + I7.7 validator-signed retry of three compute PSOs' }
 if ($MeshWorkCensus) { $mode += ' + I5.9 GPU work census + manual prologue markers' }
 if ($MeshCommands) { $mode += ' + I6.1 emitted mesh command census + automatic frame fingerprints' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
@@ -1036,7 +1077,7 @@ $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -MeshParallelArgs ([bool]$MeshParallelArgs) -MeshPackedReads ([bool]$MeshPackedReads) -OfflineComputeFallback ([bool]$OfflineComputeFallback) -WaveWideLastResort ([bool]$WaveWideLastResort) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -MeshParallelArgs ([bool]$MeshParallelArgs) -MeshPackedReads ([bool]$MeshPackedReads) -OfflineComputeFallback ([bool]$OfflineComputeFallback) -WaveWideLastResort ([bool]$WaveWideLastResort) -PsoInspect ([bool]$PsoInspect) -PsoValidatedRetry ([bool]$PsoValidatedRetry) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch
