@@ -66,6 +66,7 @@ param(
     [switch]$PsoInspect,
     [switch]$PsoValidatedRetry,
     [switch]$SendStateRestore,
+    [switch]$I84ViewRemap,
     [switch]$MeshWorkCensus,
     [switch]$MeshCommands,
     [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
@@ -123,6 +124,7 @@ function New-Cp02eLaunchOptions {
         [bool]$PsoInspect = $false,
         [bool]$PsoValidatedRetry = $false,
         [bool]$SendStateRestore = $false,
+        [bool]$I84ViewRemap = $false,
         [bool]$WorkCensus = $false,
         [bool]$MeshCommands = $false,
         [int]$MeshOutputMB = 64,
@@ -194,6 +196,7 @@ function New-Cp02eLaunchOptions {
     }
     if ($PsoValidatedRetry) { $options.More.VICTORY_I77_VALIDATED_PSO_RETRY = '1' }
     if ($SendStateRestore) { $options.More.VICTORY_I78_SEND_STATE_RESTORE = '1' }
+    if ($I84ViewRemap) { $options.More.VICTORY_I84_VIEW_REMAP = '1' }
     if ($WorkCensus) {
         $options.More.VICTORY_MESH_WORK_CENSUS = '1'
         $options.More.VICTORY_PROLOGUE_MARKERS = '1'
@@ -820,6 +823,7 @@ $metadata = @(
     "I7.7 D3D12 debug and targeted PSO inspection: $([bool]$PsoInspect)",
     "I7.7 validator-signed PSO retry: $([bool]$PsoValidatedRetry)",
     "I7.8 GPU upload COPY_DEST restoration: $([bool]$SendStateRestore)",
+    "I8.4 NVIDIA sparse descriptor remap: $([bool]$I84ViewRemap)",
     "I5.9 GPU mesh work census and F9/F10 markers: $([bool]$MeshWorkCensus)",
     "I6.1 emitted mesh command census, automatic fingerprints, no markers: $([bool]$MeshCommands)",
     'I4.6 free-RAM watchdog limit (MiB): 500',
@@ -929,6 +933,9 @@ if ($Run -and $PsoInspect -and (-not $OfflineComputeFallback -or -not $MeshBatch
 }
 if ($Run -and $SendStateRestore -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $WaveWideLastResort -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshWorkCensus -or $MeshCommands)) {
     throw 'I7.8 send-state restoration requires the I7.5 Safe 120-second reference and no other GPU experiment.'
+}
+if ($Run -and $I84ViewRemap -and (-not $OfflineComputeFallback -or -not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $SendStateRestore -or $WaveWideLastResort -or $PsoInspect -or $PsoValidatedRetry -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshParallelArgs -or $MeshPackedReads -or $MeshWorkCensus -or $MeshCommands)) {
+    throw 'I8.4 descriptor remap requires the unchanged I7.8 Safe 120-second reference without other experiments.'
 }
 if ($Run -and $MeshWorkCensus -and (-not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases)) {
     throw '-MeshWorkCensus requires Safe + -DredFaults without GPU timestamp, WPR or Performance experiments.'
@@ -1080,6 +1087,7 @@ if ($WaveWideLastResort) { $mode += ' + I7.6 wave-wide last-resort shader fallba
 if ($PsoInspect) { $mode += ' + I7.7 D3D12 debug and PSO inspection (not a benchmark)' }
 if ($PsoValidatedRetry) { $mode += ' + I7.7 validator-signed retry of three compute PSOs' }
 if ($SendStateRestore) { $mode += ' + I7.8 copy-destination state restoration' }
+if ($I84ViewRemap) { $mode += ' + I8.4 NVIDIA shader-visible view remapping' }
 if ($MeshWorkCensus) { $mode += ' + I5.9 GPU work census + manual prologue markers' }
 if ($MeshCommands) { $mode += ' + I6.1 emitted mesh command census + automatic frame fingerprints' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
@@ -1099,7 +1107,7 @@ $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -MeshParallelArgs ([bool]$MeshParallelArgs) -MeshPackedReads ([bool]$MeshPackedReads) -OfflineComputeFallback ([bool]$OfflineComputeFallback) -WaveWideLastResort ([bool]$WaveWideLastResort) -PsoInspect ([bool]$PsoInspect) -PsoValidatedRetry ([bool]$PsoValidatedRetry) -SendStateRestore ([bool]$SendStateRestore) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -MeshParallelArgs ([bool]$MeshParallelArgs) -MeshPackedReads ([bool]$MeshPackedReads) -OfflineComputeFallback ([bool]$OfflineComputeFallback) -WaveWideLastResort ([bool]$WaveWideLastResort) -PsoInspect ([bool]$PsoInspect) -PsoValidatedRetry ([bool]$PsoValidatedRetry) -SendStateRestore ([bool]$SendStateRestore) -I84ViewRemap ([bool]$I84ViewRemap) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch

@@ -1540,7 +1540,8 @@ pub fn host_settings() -> [u32; 5] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(mesh_as_compute()) | u32::from(emulate_barycentrics()) << 1,
+        u32::from(mesh_as_compute()) | u32::from(emulate_barycentrics()) << 1
+            | u32::from(super::shader::views_remapped()) << 2,
     ]
 }
 

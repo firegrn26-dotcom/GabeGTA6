@@ -94,6 +94,63 @@ struct Made {
     locks: Box<[Mutex<()>]>,
 }
 
+/// I8.4: a console descriptor index can be larger than NVIDIA's one-million
+/// shader-visible heap. The slot map is read by shaders through a raw SRV at
+/// physical host slot zero. We deliberately do not recycle assigned title
+/// slots in this first bounded experiment: an in-flight command may still
+/// have read the previous mapping. Running out maps further views to null,
+/// never to an already-live descriptor.
+struct I84Remap {
+    assigned: Vec<std::sync::atomic::AtomicU32>,
+    next: std::sync::atomic::AtomicU32,
+    pool: u32,
+    dynamic_at: u32,
+    spill: u32,
+    null: u32,
+    map: usize,
+}
+
+impl I84Remap {
+    fn store(&self, index: u32, physical: u32) {
+        if index < victory_shader::emit::SLOT_STRIDES_COUNT {
+            // SAFETY: upload-buffer memory is aligned for AtomicU32 and
+            // remains mapped for the lifetime of the HostHeap. Different
+            // threads update entries with atomic release stores.
+            unsafe {
+                (*(self.map as *const std::sync::atomic::AtomicU32).add(index as usize))
+                    .store(physical, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    fn title_slot(&self, index: u32) -> u32 {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        let Some(assigned) = self.assigned.get(index as usize) else { return self.spill };
+        let known = assigned.load(Acquire);
+        if known != 0 {
+            return known - 1;
+        }
+        let next = self.next.fetch_add(1, AcqRel);
+        if next >= self.pool {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(pool = self.pool, "I8.4 remap host slots exhausted: subsequent views read null"));
+            return self.spill;
+        }
+        let physical = 1 + next;
+        match assigned.compare_exchange(0, physical + 1, AcqRel, Acquire) {
+            Ok(_) => {
+                self.store(index, physical);
+                physical
+            }
+            Err(winner) => winner.saturating_sub(1),
+        }
+    }
+
+    fn existing(&self, index: u32) -> Option<u32> {
+        self.assigned.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+    }
+}
+
 impl Made {
     const LOCKS: usize = 1 << 14;
 
@@ -141,6 +198,9 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::raw_views`; 0: there are none), and which of
     /// them are not null.
     raw: u32,
+    /// Optional NVIDIA Pascal slot remapping; source indices elsewhere in
+    /// the renderer retain the title's numbering.
+    i84_remap: Option<I84Remap>,
     twins: Vec<std::sync::atomic::AtomicBool>,
     /// When each slot was written last (with `crate::book`; else empty).
     #[cfg(feature = "diagnostics")]
@@ -1558,6 +1618,7 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
+        let remap_requested = std::env::var("VICTORY_I84_VIEW_REMAP").is_ok_and(|v| v.trim() == "1");
         let fits = |count: u32| {
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
@@ -1571,7 +1632,7 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let twins = raw_twins() && fits(2 * RAW_TWINS);
+        let twins = !remap_requested && raw_twins() && fits(2 * RAW_TWINS);
         if twins {
             victory_shader::emit::set_raw_views(RAW_TWINS);
         }
@@ -1583,6 +1644,14 @@ pub(crate) fn probe_view_limit() {
         } else {
             PORTABLE_VIEWS
         };
+        let remap = remap_requested && (views == PORTABLE_VIEWS
+            || std::env::var("VICTORY_I84_VIEW_REMAP_FORCE").is_ok_and(|v| v.trim() == "1"));
+        if remap {
+            victory_shader::emit::set_views_remapped(true);
+            tracing::warn!(views, "I8.4 opt-in NVIDIA title-view remapping enabled; title slots assigned on demand, no slot recycling");
+        } else if remap_requested {
+            tracing::warn!(views, "I8.4 remapping requested but host heap is not capped; using normal direct descriptor indexing");
+        }
         tracing::info!(
             views,
             raw_twins = twins,
@@ -1674,13 +1743,29 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
-        let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        let remapped = !sampler && victory_shader::emit::views_remapped();
+        // A 1M-slot physical heap must hold both live title views and the
+        // per-draw dynamic tables. Reserve 2^18 dynamic slots initially;
+        // this bounded experiment makes slot-pressure visible in its logs.
+        let extra = if sampler { 0 } else if remapped { DYNAMIC } else { dynamic_slots(count, null) };
+        if remapped && count.checked_add(extra).is_none_or(|end| end > victory_shader::emit::SLOT_STRIDES_COUNT) {
+            tracing::warn!(count, extra, "I8.4 source heap exceeds slot-map bounds; refusing remapped host heap");
+            return None;
+        }
         let (heap, count, size) = if sampler {
             let fitted = count.min(SAMPLERS - 1);
             match make(SAMPLERS) {
                 Ok(heap) => (heap, fitted, SAMPLERS),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
+            }
+        } else if remapped {
+            match make(PORTABLE_VIEWS) {
+                Ok(heap) => (heap, count, PORTABLE_VIEWS),
+                Err(e) => {
+                    tracing::warn!(error = %e, "I8.4 host did not create its remapped one-million-slot view heap");
                     return None;
                 }
             }
@@ -1730,7 +1815,8 @@ impl HostHeap {
             .then(|| {
                 // The strides, then the views' title addresses
                 // (`victory_shader::emit::VIEW_ADDRESSES`).
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_BYTES);
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_BYTES)
+                    + if remapped { u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4 } else { 0 };
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -1742,6 +1828,34 @@ impl HostHeap {
             })
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
+        let i84_remap = remapped.then(|| {
+            const OWN: u32 = 3; // slot map, spill and null descriptors
+            let pool = size - extra - OWN;
+            let dynamic_at = pool + 1;
+            let null = size - 1;
+            let map = strides.as_ref().map(|(_, _, data)| {
+                data + victory_shader::emit::VIEW_REMAP_BYTES as usize
+            }).expect("I8.4 remapping requires a live upload-buffer slot map");
+            let remap = I84Remap {
+                assigned: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+                next: std::sync::atomic::AtomicU32::new(0),
+                pool,
+                dynamic_at,
+                spill: size - 2,
+                null,
+                map,
+            };
+            // Unassigned title slots and indices beyond the title's heap
+            // must read a valid *null*, never descriptor zero (the map).
+            for index in 0..victory_shader::emit::SLOT_STRIDES_COUNT {
+                remap.store(index, null);
+            }
+            for d in 0..extra {
+                remap.store(count + d, dynamic_at + d);
+            }
+            tracing::warn!(pool, dynamic = extra, title = count, "I8.4 physical descriptor layout (source indices retained)");
+            remap
+        });
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -1752,6 +1866,7 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             raw,
+            i84_remap,
             twins: (0..if raw == 0 { 0 } else { count + extra }).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             #[cfg(feature = "diagnostics")]
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
@@ -1793,6 +1908,28 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+        }
+        if let (Some(remap), Some((buffer, _, _)), Some(host)) = (&h.i84_remap, &h.strides, host()) {
+            // The raw SRV at slot zero exposes just the remapping dwords.
+            let map_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: u64::from(victory_shader::emit::VIEW_REMAP_BYTES) / 4,
+                        NumElements: victory_shader::emit::SLOT_STRIDES_COUNT,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: the upload buffer lives in `h.strides` and covers the
+            // map range, physical slot zero is reserved for its view.
+            unsafe {
+                host.device.CreateShaderResourceView(buffer, Some(&map_view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.cpu });
+            }
+            tracing::info!(pool = remap.pool, null = remap.null, "I8.4 shader-visible descriptor remap initialized");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
@@ -2880,6 +3017,14 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        // A title slot never assigned a physical descriptor already reads
+        // the null descriptor through the map. Do not spend one of the
+        // scarce NVIDIA physical slots just to initialize another null.
+        if self.i84_remap.as_ref().is_some_and(|r| index < self.count && r.existing(index).is_none()) {
+            self.clear_twin(index);
+            self.keep(index, None);
+            return;
+        }
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -3050,8 +3195,14 @@ impl HostHeap {
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
         let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        // The CPU's spill descriptor is a write-only sink, not a resource
+        // that any title shader should see through a root descriptor table.
+        let physical = match &self.i84_remap {
+            Some(r) if index < self.count => r.existing(index).unwrap_or(r.null),
+            _ => self.physical_slot(index),
+        };
         D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: start + u64::from(index) * u64::from(self.step),
+            ptr: start + u64::from(physical) * u64::from(self.step),
         }
     }
 
@@ -3191,9 +3342,21 @@ impl HostHeap {
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
     }
 
+    /// Physical D3D12 slot of the console's index. Dynamic slots are a
+    /// stable contiguous region; title slots are assigned only on first
+    /// creation. An exhausted pool uses a write-only spill descriptor.
+    fn physical_slot(&self, index: u32) -> u32 {
+        let Some(remap) = &self.i84_remap else { return index };
+        if index < self.count {
+            return remap.title_slot(index);
+        }
+        let d = index - self.count;
+        if d < self.dynamic { remap.dynamic_at + d } else { remap.spill }
+    }
+
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: self.cpu + index as usize * self.step as usize,
+            ptr: self.cpu + self.physical_slot(index) as usize * self.step as usize,
         }
     }
 
@@ -5143,6 +5306,62 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn i84_sparse_remap_keeps_source_indices_and_nulls_unallocated_slots() {
+        use std::sync::atomic::{AtomicU32, Ordering::Acquire};
+        let null = 999_999;
+        let map: Vec<_> = (0..128).map(|_| AtomicU32::new(null)).collect();
+        let remap = I84Remap {
+            assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            next: AtomicU32::new(0),
+            pool: 3,
+            dynamic_at: 4,
+            spill: 7,
+            null,
+            map: map.as_ptr() as usize,
+        };
+        assert_eq!(map[12].load(Acquire), null);
+        assert_eq!(remap.existing(12), None);
+        assert_eq!(remap.title_slot(12), 1);
+        assert_eq!(remap.title_slot(4), 2);
+        assert_eq!(remap.title_slot(12), 1);
+        assert_eq!(remap.title_slot(15), 3);
+        assert_eq!(remap.title_slot(1), remap.spill);
+        assert_eq!(remap.existing(1), None);
+        assert_eq!(map[12].load(Acquire), 1);
+        assert_eq!(map[4].load(Acquire), 2);
+        assert_eq!(map[15].load(Acquire), 3);
+        assert_eq!(map[1].load(Acquire), null);
+    }
+
+    #[test]
+    #[ignore = "run alone on Windows WARP with VICTORY_I84_VIEW_REMAP=1 and VICTORY_I84_VIEW_REMAP_FORCE=1"]
+    fn i84_warp_physical_heap_preserves_far_title_indices() {
+        use std::sync::atomic::Ordering::Acquire;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("VICTORY_I84_VIEW_REMAP").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("VICTORY_I84_VIEW_REMAP_FORCE").as_deref(), Ok("1"));
+        let host = HostHeap::new(false, 1_245_184).expect("I8.4 WARP physical descriptor heap");
+        let map = host.i84_remap.as_ref().expect("I8.4 map and root SRV");
+        assert_eq!(host.count(), 1_245_184);
+        assert!(map.pool >= 700_000);
+        let a = host.physical_slot(1_200_000);
+        let b = host.physical_slot(1_244_000);
+        assert_ne!(a, b);
+        assert!((1..=map.pool).contains(&a));
+        assert!((1..=map.pool).contains(&b));
+        // SAFETY: mapped upload memory remains live in `host.strides`.
+        unsafe {
+            let entries = map.map as *const std::sync::atomic::AtomicU32;
+            assert_eq!((*entries.add(1_200_000)).load(Acquire), a);
+            assert_eq!((*entries.add(1_244_000)).load(Acquire), b);
+            assert_eq!((*entries.add(1_100_000)).load(Acquire), map.null);
+            assert_eq!((*entries.add(host.count() as usize)).load(Acquire), map.dynamic_at);
+        }
+        assert_eq!(host.physical_slot(host.count()), map.dynamic_at);
+        assert_eq!(host.physical_slot(host.count() + DYNAMIC - 1), map.dynamic_at + DYNAMIC - 1);
+    }
 
     /// CP-02I I2e-b2: unlike the separate-slot recording test, two CPU
     /// recording threads race to mirror DIFFERENT generations into the SAME

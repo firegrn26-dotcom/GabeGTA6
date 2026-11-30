@@ -43,6 +43,11 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
 pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+/// I8.4: an optional GPU-readable title-slot -> physical host-slot table.
+/// It follows the existing stride and title-address tables in their upload
+/// buffer; the raw SRV at host descriptor slot zero points at this region.
+pub const VIEW_REMAP_BYTES: u32 = SLOT_STRIDES_BYTES;
+pub const VIEW_REMAP_SLOT: u32 = 0;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -167,6 +172,18 @@ pub(crate) struct Geometry {
 /// larger) hung its GPU (GPU-based validation: "descriptor heap index out of bounds"), and AMD
 /// RDNA3 took a page fault and removed the device.
 static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// I8.4: on capped NVIDIA heaps a shader must not mistake the console's
+/// descriptor index for the corresponding physical D3D12 heap position.
+static VIEWS_REMAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_views_remapped(on: bool) {
+    VIEWS_REMAPPED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn views_remapped() -> bool {
+    VIEWS_REMAPPED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
@@ -524,7 +541,16 @@ impl Shader {
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let index = if !sampler && !bounded && views_remapped() {
+            // The console's heap may have more entries than the host's
+            // shader-visible heap. Clamp the *lookup* before loading its
+            // physical host index; an unmapped entry names a null view.
+            let last = self.m.i32(SLOT_STRIDES_COUNT - 1);
+            let i32t = self.t.i32;
+            let bounded_index = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            self.m.tag(bounded_index, super::bitcode::Tag::Clamp);
+            self.remapped_host_slot(block, bounded_index)
+        } else if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
@@ -560,6 +586,24 @@ impl Shader {
             &[index, s, n],
         );
         self.annotate(block, h, props.0, props.1)
+    }
+
+    /// Fetch one dword from the host's remap buffer at descriptor slot zero.
+    /// This is deliberately separate from `heap_handle` so the map handle
+    /// itself never needs another remap lookup.
+    fn remapped_host_slot(&mut self, block: usize, index: V) -> V {
+        let at = self.m.i32(VIEW_REMAP_SLOT);
+        let (sampler, nonuniform) = (self.m.bool(false), self.m.bool(false));
+        let map = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[at, sampler, nonuniform]);
+        let map = self.annotate(block, map, 11, 0);
+        let shift = self.m.i32(2);
+        let byte = self.m.bin(block, super::bitcode::Bin::Shl, index, shift);
+        let undef = self.m.undef(self.t.i32);
+        let mask = self.m.i8(1);
+        let alignment = self.m.i32(4);
+        let result = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret, 139, &[map, byte, undef, mask, alignment]);
+        let host = self.m.extract(block, result, 0);
+        self.m.cast(block, super::bitcode::Cast::Bitcast, host, self.t.i32)
     }
 
     /// The finished container.
