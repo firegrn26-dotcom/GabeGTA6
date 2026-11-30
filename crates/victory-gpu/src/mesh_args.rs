@@ -159,7 +159,7 @@ unsafe impl Sync for Made {}
 
 fn made() -> Option<&'static Made> {
     static MADE: std::sync::OnceLock<Option<Made>> = std::sync::OnceLock::new();
-    MADE.get_or_init(|| match make() {
+    MADE.get_or_init(|| match make(false) {
         Ok(m) => Some(m),
         Err(e) => {
             tracing::warn!(error = %e, "no arguments for indirect mesh dispatches run as compute programs: they are dropped");
@@ -169,11 +169,27 @@ fn made() -> Option<&'static Made> {
     .as_ref()
 }
 
-fn make() -> windows::core::Result<Made> {
+fn wave_made() -> Option<&'static Made> {
+    static MADE: std::sync::OnceLock<Option<Made>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| match make(true) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            tracing::warn!(error = %e, "I7.0 wave mesh arguments unavailable; default mesh argument path is unaffected");
+            None
+        }
+    })
+    .as_ref()
+}
+
+pub(crate) fn wave_ready() -> bool {
+    wave_on() && wave_made().is_some()
+}
+
+fn make(wave: bool) -> windows::core::Result<Made> {
     let host = host().ok_or_else(windows::core::Error::empty)?;
     let device = &host.device;
     // Keep the original 32-byte single-slice baseline when no opt-in is set.
-    let source = if wave_on() {
+    let source = if wave {
         format!("#define I70_WAVE 1\n{SOURCE}")
     } else if batch_count_gate_on() {
         format!("#define I58_BATCH_ARGS 1\n#define I60_BATCH_COUNT_GATE 1\n{SOURCE}")
@@ -214,7 +230,7 @@ fn make() -> windows::core::Result<Made> {
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
     let args = host
-        .uav_buffer(if wave_on() {
+        .uav_buffer(if wave {
             WAVE_COUNT_AT + 4
         } else if batch_count_gate_on() {
             BATCH_COUNTS_AT + BATCH_COUNT_STRIDE * u64::from(BATCH_LIMIT)
@@ -294,7 +310,7 @@ pub(crate) fn write_wave(
     if !wave_on() || slices == 0 || slices > WAVE_LIMIT || capacity == 0 {
         return None;
     }
-    let m = made()?;
+    let m = wave_made()?;
     let l = &list.list;
     list.keep(&m.args);
     // SAFETY: the argument resource is in COMMON after done(), and the
@@ -372,6 +388,17 @@ pub(crate) fn done(list: &HostList) {
     let Some(m) = made() else {
         return;
     };
+    done_inner(list, m);
+}
+
+pub(crate) fn done_wave(list: &HostList) {
+    let Some(m) = wave_made() else {
+        return;
+    };
+    done_inner(list, m);
+}
+
+fn done_inner(list: &HostList, m: &Made) {
     // SAFETY: an open list; the buffer lives as long as the process.
     unsafe {
         list.list.ResourceBarrier(&[transition(

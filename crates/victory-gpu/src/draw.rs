@@ -3768,8 +3768,11 @@ impl State {
                 .and_then(|s| s.root_uavs.iter().find(|r| r.0 == victory_shader::emit::SLOT_MESH_OUT))
                 .map(|r| r.1)
                 .zip(compute_word(&m.compute, victory_shader::emit::USER_MESH_GROUP_BASE))
-                .is_some_and(|(out, (constant, _))| constant < out);
-            if can_wave {
+                .is_some_and(|(out, (constant, word))| {
+                    constant < out
+                        && wave_signatures(&m.compute.root, constant, word, out, &p.root, m.records).is_some()
+                });
+            if can_wave && crate::mesh_args::wave_ready() {
                 let Some((_, size)) = mesh_out() else {
                     return false;
                 };
@@ -4023,7 +4026,7 @@ impl State {
                 let bound = self.bind(list, &m.compute, true);
                 std::mem::swap(&mut self.compute, &mut self.graphics);
                 if !bound {
-                    crate::mesh_args::done(list);
+                    crate::mesh_args::done_wave(list);
                     return i > 0;
                 }
                 // SAFETY: each compute command sets both the group base and
@@ -4054,7 +4057,7 @@ impl State {
                         D3D12_RESOURCE_STATE_COMMON,
                     )]);
                 }
-                crate::mesh_args::done(list);
+                crate::mesh_args::done_wave(list);
                 if !drawn {
                     return i > 0;
                 }
