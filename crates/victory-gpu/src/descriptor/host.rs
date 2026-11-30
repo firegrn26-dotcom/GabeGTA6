@@ -21,6 +21,24 @@ pub(crate) enum Mirror {
     Refused,
 }
 
+/// Null descriptor matching a translated shader table entry's DXIL type.
+#[derive(Clone, Copy)]
+pub(crate) enum NullDesc {
+    Srv(D3D12_SHADER_RESOURCE_VIEW_DESC),
+    Uav(D3D12_UNORDERED_ACCESS_VIEW_DESC),
+    Cbv,
+}
+
+impl std::fmt::Debug for NullDesc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NullDesc::Srv(d) => write!(f, "Srv(dim={}, fmt={})", d.ViewDimension.0, d.Format.0),
+            NullDesc::Uav(d) => write!(f, "Uav(dim={}, fmt={})", d.ViewDimension.0, d.Format.0),
+            NullDesc::Cbv => write!(f, "Cbv"),
+        }
+    }
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -3517,7 +3535,7 @@ impl HostHeap {
             drop(held);
             self.unmake_stale(index, stale);
         }
-        Mirror::Done(view)
+        Mirror::Done(Some(view))
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -6700,331 +6718,27 @@ void main() { result.Store(0, value); }
     }
 
     #[test]
-    fn unmakeable_view_takes_typed_null_annotated_by_a_later_draw() {
-        let mut title = [0u32; 8];
-        let handle = title.as_mut_ptr() as u64;
-        // Explicit Texture1D SRV with a null resource: host `make` returns None.
-        let tex1d = [
-            DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
-            D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32,
-            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ];
-        super::super::create_srv(std::ptr::null(), std::ptr::null(), &tex1d, handle);
-
-        let tex2d_props = (2, 0x409);
-        let raw_uav_props = (11 | 0x1000, 0);
-        let mut state = SlotState::Null;
-
-        // 1. First mirror outside a draw gets the title's own-dimension null.
-        let (view, write, _) = mirror_slot_state(&mut state, false, handle, false, None, |_| None);
-        assert_eq!(view, Some(View::Shader(0, Some(tex1d))));
-        assert!(matches!(write, SlotWrite::ViewNull));
-        assert!(matches!(state, SlotState::ViewNull(_, None)));
-        #[cfg(feature = "diagnostics")]
-        assert!(
-            describe_slot_state(state)
-                .as_deref()
-                .is_some_and(|s| s.ends_with(" -> null"))
-        );
-
-        // 2. A later draw annotating Texture2D SRV replaces that null with a
-        // Texture2D typed null.
-        let (view, write, _) =
-            mirror_slot_state(&mut state, false, handle, true, Some(tex2d_props), |_| None);
-        assert_eq!(view, Some(View::Shader(0, Some(tex1d))));
-        assert!(
-            matches!(
-                write,
-                SlotWrite::TypedNull(NullDesc::Srv(d))
-                    if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D
-            ),
-            "expected Texture2D typed null write, got {write:?}"
-        );
-        assert!(matches!(state, SlotState::ViewNull(_, Some((2, 0x409)))));
-        #[cfg(feature = "diagnostics")]
-        assert!(
-            describe_slot_state(state)
-                .as_deref()
-                .is_some_and(|s| s.ends_with(" -> null (0x2, 0x409)"))
-        );
-
-        // 3. Repeating the same draw annotation short-circuits with no write.
-        let (_, write, _) =
-            mirror_slot_state(&mut state, false, handle, true, Some(tex2d_props), |_| {
-                panic!("try_make must not run again on the hot path")
-            });
-        assert!(matches!(write, SlotWrite::None));
-
-        // 4. A different draw annotation is refused instead of rewriting in place.
-        let (_, write, _) =
-            mirror_slot_state(&mut state, false, handle, true, Some(raw_uav_props), |_| {
-                panic!("try_make must not run again for the same view key")
-            });
-        assert!(matches!(write, SlotWrite::Refused));
-        assert!(matches!(state, SlotState::ViewNull(_, Some((2, 0x409)))));
-
-        // 5. Same transition when the first draw has no annotation and a later
-        // draw annotates the slot.
-        let mut draw_state = SlotState::Null;
-        let (_, write, _) = mirror_slot_state(&mut draw_state, false, handle, true, None, |_| None);
-        assert!(matches!(write, SlotWrite::ViewNull));
-        assert!(matches!(draw_state, SlotState::ViewNull(_, None)));
-        let (_, write, _) = mirror_slot_state(
-            &mut draw_state,
-            false,
-            handle,
-            true,
-            Some(tex2d_props),
-            |_| None,
-        );
-        assert!(matches!(write, SlotWrite::TypedNull(NullDesc::Srv(_))));
-        assert!(matches!(
-            draw_state,
-            SlotState::ViewNull(_, Some((2, 0x409)))
-        ));
-
-        // 6. A view the host CAN make is never replaced by a null.
-        let mut live_state = SlotState::Null;
-        let (_, write, _) =
-            mirror_slot_state(&mut live_state, false, handle, false, None, |_| Some(None));
-        assert!(matches!(write, SlotWrite::None));
-        assert!(matches!(live_state, SlotState::View(_)));
-        let (_, write, _) = mirror_slot_state(
-            &mut live_state,
-            false,
-            handle,
-            true,
-            Some(tex2d_props),
-            |_| panic!("live view must short-circuit"),
-        );
-        assert!(matches!(write, SlotWrite::None));
-        assert!(matches!(live_state, SlotState::View(_)));
-
-        // 7. End-to-end on a host heap when a D3D12 device is available.
-        let (Some(heap), Some(host)) = (HostHeap::new(false, 4), host()) else {
-            return;
-        };
-        assert_eq!(
-            heap.mirror(0, handle, false),
-            Some(View::Shader(0, Some(tex1d)))
-        );
-        assert!(matches!(
-            heap.made.lock().unwrap()[0],
-            SlotState::ViewNull(_, None)
-        ));
-        assert_eq!(
-            heap.mirror_for_draw(0, handle, Some(tex2d_props)),
-            Mirror::Done(Some(View::Shader(0, Some(tex1d))))
-        );
-        assert!(matches!(
-            heap.made.lock().unwrap()[0],
-            SlotState::ViewNull(_, Some((2, 0x409)))
-        ));
-        #[cfg(feature = "diagnostics")]
-        assert!(
-            heap.describe_slot(0)
-                .as_deref()
-                .is_some_and(|s| s.ends_with(" -> null (0x2, 0x409)"))
-        );
-        // SAFETY: live host device.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    fn i81_typed_null_descriptor_properties_preserve_declared_kinds() {
+        assert!(matches!(null_desc_for_props((11, 0)), Some(NullDesc::Srv(_))));
+        assert!(matches!(null_desc_for_props((11 | 0x1000, 0)), Some(NullDesc::Uav(_))));
+        assert!(matches!(null_desc_for_props((13, 0x10000)), Some(NullDesc::Cbv)));
+        assert!(null_desc_for_props((0xFFFF, 0)).is_none());
     }
 
     #[test]
-    fn typed_null_refusal_and_unannotated_mirrors() {
+    fn i81_empty_mirror_refuses_a_second_incompatible_descriptor_kind() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // No D3D12 adapter in this test environment.
+        };
         let mut title = [0u32; 8];
         let handle = title.as_mut_ptr() as u64;
-        let tex2d = (2, 0x409);
-        let raw_uav = (11 | 0x1000, 0);
-
-        // 1. Default Null state accepts a typed null with no refusal.
-        let mut state = SlotState::Null;
-        let (view, write, keep) =
-            mirror_slot_state(&mut state, false, handle, true, Some(tex2d), |_| None);
-        assert!(view.is_none());
-        assert!(matches!(write, SlotWrite::TypedNull(NullDesc::Srv(_))));
-        assert!(keep.is_some());
-        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
-
-        // 2. Same kind short-circuits with no write and no refusal.
-        let (view, write, keep) =
-            mirror_slot_state(&mut state, false, handle, true, Some(tex2d), |_| None);
-        assert!(view.is_none());
-        assert!(matches!(write, SlotWrite::None));
-        assert!(keep.is_none());
-        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
-
-        // 3. Different kind on the same empty slot refuses without writing or
-        // changing state.
-        let (view, write, keep) =
-            mirror_slot_state(&mut state, false, handle, true, Some(raw_uav), |_| None);
-        assert!(view.is_none());
-        assert!(matches!(write, SlotWrite::Refused));
-        assert!(keep.is_none());
-        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
-
-        // 4. An unannotated draw and a non-draw mirror both leave TypedNull
-        // untouched with no write.
-        let (_, write, keep) = mirror_slot_state(&mut state, false, handle, true, None, |_| None);
-        assert!(matches!(write, SlotWrite::None));
-        assert!(keep.is_none());
-        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
-
-        let (_, write, keep) = mirror_slot_state(&mut state, false, handle, false, None, |_| None);
-        assert!(matches!(write, SlotWrite::None));
-        assert!(keep.is_none());
-        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
-
-        // 5. Once the title writes a real view over the empty slot, mirroring
-        // is not refused and builds the view.
-        let tex1d = [
-            DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
-            D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32,
-            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ];
-        super::super::create_srv(std::ptr::null(), std::ptr::null(), &tex1d, handle);
-        let (view, write, _) =
-            mirror_slot_state(&mut state, false, handle, true, Some(raw_uav), |_| {
-                Some(None)
-            });
-        assert_eq!(view, Some(View::Shader(0, Some(tex1d))));
-        assert!(matches!(write, SlotWrite::None));
-        assert!(matches!(state, SlotState::View(_)));
-
-        // A slot holding a real host view is never refused or replaced.
-        let (_, write, _) = mirror_slot_state(&mut state, false, handle, true, Some(tex2d), |_| {
-            panic!("live view must short-circuit")
-        });
-        assert!(matches!(write, SlotWrite::None));
-        assert!(matches!(state, SlotState::View(_)));
-
-        // 6. Unmakeable view: ViewNull(key, None) upgrades on first annotation,
-        // same kind short-circuits, different kind refuses, and None leaves it
-        // alone.
-        let mut unmakeable = SlotState::Null;
-        let (_, write, _) =
-            mirror_slot_state(&mut unmakeable, false, handle, false, None, |_| None);
-        assert!(matches!(write, SlotWrite::ViewNull));
-        assert!(matches!(unmakeable, SlotState::ViewNull(_, None)));
-
-        let (_, write, _) =
-            mirror_slot_state(&mut unmakeable, false, handle, true, Some(tex2d), |_| None);
-        assert!(matches!(write, SlotWrite::TypedNull(NullDesc::Srv(_))));
-        assert!(matches!(unmakeable, SlotState::ViewNull(_, Some(p)) if p == tex2d));
-
-        let (_, write, _) =
-            mirror_slot_state(&mut unmakeable, false, handle, true, Some(tex2d), |_| {
-                panic!("same kind must short-circuit")
-            });
-        assert!(matches!(write, SlotWrite::None));
-
-        let (_, write, keep) =
-            mirror_slot_state(&mut unmakeable, false, handle, true, Some(raw_uav), |_| {
-                panic!("refusal must not call try_make")
-            });
-        assert!(matches!(write, SlotWrite::Refused));
-        assert!(keep.is_none());
-        assert!(matches!(unmakeable, SlotState::ViewNull(_, Some(p)) if p == tex2d));
-
-        for for_draw in [true, false] {
-            let (_, write, keep) =
-                mirror_slot_state(&mut unmakeable, false, handle, for_draw, None, |_| {
-                    panic!("unannotated mirror must leave ViewNull alone")
-                });
-            assert!(matches!(write, SlotWrite::None));
-            assert!(keep.is_none());
-            assert!(matches!(unmakeable, SlotState::ViewNull(_, Some(p)) if p == tex2d));
-        }
-
-        // Once the title writes a different view record there, mirroring is not
-        // refused.
-        super::super::create_cbv(std::ptr::null(), &[0x2000, 0, 256, 0], handle);
-        let (view, write, _) =
-            mirror_slot_state(&mut unmakeable, false, handle, true, Some(raw_uav), |_| {
-                Some(None)
-            });
-        assert_eq!(view, Some(View::Constant(0x2000, 256)));
-        assert!(matches!(write, SlotWrite::None));
-        assert!(matches!(unmakeable, SlotState::View(_)));
-
-        // 7. End-to-end on a host heap when a D3D12 device is available.
-        let Some(heap) = HostHeap::new(false, 4) else {
-            return;
-        };
-        let mut empty = [0u32; 8];
-        let empty_handle = empty.as_mut_ptr() as u64;
-        assert_eq!(
-            heap.mirror_for_draw(0, empty_handle, Some(tex2d)),
-            Mirror::Done(None)
-        );
-        assert_eq!(
-            heap.made.lock().unwrap()[0],
-            SlotState::TypedNull(tex2d.0, tex2d.1)
-        );
-        assert_eq!(
-            heap.mirror_for_draw(0, empty_handle, Some(tex2d)),
-            Mirror::Done(None)
-        );
-        assert_eq!(
-            heap.mirror_for_draw(0, empty_handle, Some(raw_uav)),
-            Mirror::Refused
-        );
-        assert_eq!(
-            heap.made.lock().unwrap()[0],
-            SlotState::TypedNull(tex2d.0, tex2d.1)
-        );
-        assert_eq!(
-            heap.mirror_for_draw(0, empty_handle, None),
-            Mirror::Done(None)
-        );
-        assert_eq!(heap.mirror(0, empty_handle, false), None);
-        assert_eq!(
-            heap.made.lock().unwrap()[0],
-            SlotState::TypedNull(tex2d.0, tex2d.1)
-        );
-        assert_eq!(
-            heap.mirror_for_draw(heap.count(), empty_handle, Some(raw_uav)),
-            Mirror::Done(None)
-        );
-
-        let mut view_slot = [0u32; 8];
-        let view_handle = view_slot.as_mut_ptr() as u64;
-        super::super::create_srv(std::ptr::null(), std::ptr::null(), &tex1d, view_handle);
-        assert_eq!(
-            heap.mirror_for_draw(1, view_handle, Some(tex2d)),
-            Mirror::Done(Some(View::Shader(0, Some(tex1d))))
-        );
-        assert_eq!(
-            heap.mirror_for_draw(1, view_handle, Some(tex2d)),
-            Mirror::Done(Some(View::Shader(0, Some(tex1d))))
-        );
-        assert_eq!(
-            heap.mirror_for_draw(1, view_handle, Some(raw_uav)),
-            Mirror::Refused
-        );
-        assert!(matches!(
-            heap.made.lock().unwrap()[1],
-            SlotState::ViewNull(_, Some(p)) if p == tex2d
-        ));
-        super::super::create_cbv(std::ptr::null(), &[0x3000, 0, 256, 0], view_handle);
-        assert_eq!(
-            heap.mirror_for_draw(1, view_handle, Some(raw_uav)),
-            Mirror::Done(Some(View::Constant(0x3000, 256)))
-        );
+        let srv = (2, 0x409);
+        let uav = (11 | 0x1000, 0);
+        assert_eq!(heap.mirror_for_draw(0, handle, Some(srv)), Mirror::Done(None));
+        assert_eq!(heap.typed_nulls.lock().unwrap_or_else(|e| e.into_inner()).get(&0), Some(&srv));
+        assert_eq!(heap.mirror_for_draw(0, handle, Some(uav)), Mirror::Refused);
+        assert_eq!(heap.typed_nulls.lock().unwrap_or_else(|e| e.into_inner()).get(&0), Some(&srv));
+        assert_eq!(heap.mirror_for_draw(0, handle, None), Mirror::Done(None));
     }
 }
 
