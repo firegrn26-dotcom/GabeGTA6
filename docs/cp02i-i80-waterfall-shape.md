@@ -10,6 +10,8 @@ When `Tracer::waterfall` cannot prove a one-block, self-loop descriptor-waterfal
 
 Original author reports 149 to 41 barriers in one decal pass and a 2.5–4 ms improvement in some RTX 3090 Ti GPU-bound frames, **not** a measurement or prediction for GTX 1080 Ti. Code integration is not proof of image correctness or FPS gain.
 
+`victory-shader::TRANSLATOR_VERSION` is bumped from 2 to 3. The disk cache otherwise serves translations from the old build unchanged despite new source code (`shader_cache.rs`), which would silently invalidate the experiment. Consequently the first I80 run may compile shaders into a fresh version-3 cache; this is a potential **cold-cache confounder**, not GPU performance. Inspect the cache counters in logs and, if needed, repeat only B after warming before accepting an FPS conclusion. Do not delete the user's old cache to make the comparison.
+
 ## A/B on the user's physical GTX 1080 Ti
 
 `scripts/i80-ab-waterfall.ps1` runs two fixed 120-second modes, each with the same I7.5 Safe/Series S/1280x720/MipDrop3 baseline: DRED faults only, 512 MiB mesh output, batched mesh arguments, offline compute fallback, 2048 MiB optional CPU-window budget, 500 MiB free-RAM guard polled every second. CountGate, MeshWave, approximate wave64 fallback, D3D12 debug layer, PIX, WPR, and GPU timestamps are all OFF.
