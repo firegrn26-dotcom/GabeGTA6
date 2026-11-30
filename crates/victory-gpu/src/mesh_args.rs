@@ -15,6 +15,8 @@
 //! I6.0 optionally emits GPU command counts *in that same batched dispatch*;
 //! zero slices then cause both ExecuteIndirect calls to read a zero count.
 //! No extra shader dispatch or GPU-to-CPU synchronization is introduced.
+//! I7.1 optionally uses 64 GPU threads instead of a serial loop to generate
+//! the same I5.8 argument slots. ExecuteIndirect calls and barriers are intact.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -48,6 +50,18 @@ pub(crate) fn wave_on() -> bool {
         batch_args_on()
             && !batch_count_gate_on()
             && std::env::var_os("VICTORY_MESH_WAVE").is_some_and(|v| v == "1")
+    })
+}
+
+/// I7.1 changes only how the I5.8 argument records are produced. Never
+/// combine it with the unsuccessful counted-command or wave experiments.
+pub(crate) fn parallel_batch_args_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        batch_args_on()
+            && !batch_count_gate_on()
+            && !wave_on()
+            && std::env::var_os("VICTORY_MESH_PARALLEL_ARGS").is_some_and(|v| v == "1")
     })
 }
 
@@ -102,8 +116,12 @@ cbuffer Mesh : register(b0) {
 ByteAddressBuffer record : register(t0);
 RWByteAddressBuffer args : register(u0);
 [RootSignature(RS)]
+#if I71_PARALLEL_BATCH_ARGS
+[numthreads(64, 1, 1)]
+#else
 [numthreads(1, 1, 1)]
-void main() {
+#endif
+void main(uint3 thread_id : SV_GroupThreadID) {
     uint total = record.Load(0);
 #if I70_WAVE
     uint active = total > base ? min(slices, (total - base + capacity - 1u) / capacity) : 0u;
@@ -124,7 +142,14 @@ void main() {
         args.Store4(draw_at + 8u, uint4(groups * max_primitives * 3u, 1u, 0u, 0u));
     }
 #elif I58_BATCH_ARGS
+#if I71_PARALLEL_BATCH_ARGS
+    // Each thread owns one disjoint pair of 16-byte indirect records.
+    // This is the exact I5.8 layout, without its 64-iteration serial loop.
+    uint i = thread_id.x;
+    if (i < slices) {
+#else
     [loop] for (uint i = 0u; i < slices; ++i) {
+#endif
         uint group_base = base + i * capacity;
         uint groups = total > group_base ? min(total - group_base, capacity) : 0u;
         uint at = i * 32u;
@@ -191,6 +216,8 @@ fn make(wave: bool) -> windows::core::Result<Made> {
     // Keep the original 32-byte single-slice baseline when no opt-in is set.
     let source = if wave {
         format!("#define I70_WAVE 1\n{SOURCE}")
+    } else if parallel_batch_args_on() {
+        format!("#define I58_BATCH_ARGS 1\n#define I71_PARALLEL_BATCH_ARGS 1\n{SOURCE}")
     } else if batch_count_gate_on() {
         format!("#define I58_BATCH_ARGS 1\n#define I60_BATCH_COUNT_GATE 1\n{SOURCE}")
     } else if batch_args_on() {
@@ -418,6 +445,46 @@ mod tests {
     };
 
     #[test]
+    fn i71_parallel_arg_lanes_match_serial_i58_slots_without_overlap() {
+        assert_eq!(BATCH_LIMIT, 64);
+        assert!(SOURCE.contains("[numthreads(64, 1, 1)]"));
+        assert!(SOURCE.contains("uint i = thread_id.x;"));
+        assert!(SOURCE.contains("if (i < slices)"));
+
+        for capacity in [1u32, 3, 512, 16_384, 65_535] {
+            for actual_groups in [0u32, 1, 183, 1024, 65_535] {
+                for slices in [1u32, 7, 32, BATCH_LIMIT] {
+                    let mut stores = Vec::new();
+                    for lane in 0..BATCH_LIMIT {
+                        if lane >= slices {
+                            continue;
+                        }
+                        let base = lane * capacity;
+                        let parallel_groups = actual_groups.saturating_sub(base).min(capacity);
+                        let serial_groups = if actual_groups > base {
+                            (actual_groups - base).min(capacity)
+                        } else {
+                            0
+                        };
+                        assert_eq!(parallel_groups, serial_groups);
+
+                        let dispatch_offset = u64::from(lane) * BATCH_STRIDE + DISPATCH_AT;
+                        let draw_offset = u64::from(lane) * BATCH_STRIDE + DRAW_AT;
+                        assert_eq!(dispatch_offset % 4, 0);
+                        assert_eq!(draw_offset, dispatch_offset + 16);
+                        assert!(draw_offset + 16 <= u64::from(BATCH_LIMIT) * BATCH_STRIDE);
+                        stores.push((dispatch_offset, draw_offset + 16));
+                    }
+                    assert_eq!(stores.len(), slices as usize);
+                    for pair in stores.windows(2) {
+                        assert_eq!(pair[0].1, pair[1].0, "indirect records must never overlap");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn i70_wave_layout_and_gpu_counts_cover_all_clamped_groups() {
         assert_eq!(WAVE_LIMIT, 8);
         assert_eq!(WAVE_STRIDE, 24); // constant + root UAV + dispatch, or root SRV + draw
@@ -469,10 +536,11 @@ mod tests {
 
     #[test]
     fn baseline_count_gate_and_batched_args_shaders_compile_with_d3dcompiler() {
-        for mode in ["reference", "count-gate", "batch-args", "batch-count-gate", "wave"] {
+        for mode in ["reference", "count-gate", "batch-args", "parallel-batch-args", "batch-count-gate", "wave"] {
             let code = match mode {
                 "count-gate" => format!("#define I56_COUNT_GATE 1\n{SOURCE}"),
                 "batch-args" => format!("#define I58_BATCH_ARGS 1\n{SOURCE}"),
+                "parallel-batch-args" => format!("#define I58_BATCH_ARGS 1\n#define I71_PARALLEL_BATCH_ARGS 1\n{SOURCE}"),
                 "batch-count-gate" => format!("#define I58_BATCH_ARGS 1\n#define I60_BATCH_COUNT_GATE 1\n{SOURCE}"),
                 "wave" => format!("#define I70_WAVE 1\n{SOURCE}"),
                 _ => SOURCE.to_owned(),

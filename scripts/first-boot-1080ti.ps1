@@ -59,6 +59,7 @@ param(
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
     [switch]$MeshWave,
+    [switch]$MeshParallelArgs,
     [switch]$MeshWorkCensus,
     [switch]$MeshCommands,
     [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
@@ -109,6 +110,7 @@ function New-Cp02eLaunchOptions {
         [bool]$BatchArgs = $false,
         [bool]$BatchCountGate = $false,
         [bool]$MeshWave = $false,
+        [bool]$MeshParallelArgs = $false,
         [bool]$WorkCensus = $false,
         [bool]$MeshCommands = $false,
         [int]$MeshOutputMB = 64,
@@ -170,6 +172,7 @@ function New-Cp02eLaunchOptions {
     if ($BatchArgs) { $options.More.VICTORY_MESH_BATCH_ARGS = '1' }
     if ($BatchCountGate) { $options.More.VICTORY_MESH_BATCH_COUNT_GATE = '1' }
     if ($MeshWave) { $options.More.VICTORY_MESH_WAVE = '1' }
+    if ($MeshParallelArgs) { $options.More.VICTORY_MESH_PARALLEL_ARGS = '1' }
     if ($WorkCensus) {
         $options.More.VICTORY_MESH_WORK_CENSUS = '1'
         $options.More.VICTORY_PROLOGUE_MARKERS = '1'
@@ -252,6 +255,7 @@ if ($SelfTest) {
     $batchOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $batchGateOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -BatchCountGate $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $meshWaveOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshWave $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
+    $parallelArgsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -BatchArgs $true -MeshParallelArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $workOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -WorkCensus $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $commandsOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -MeshCommands $true -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
     $denseOptions = New-Cp02eLaunchOptions -FastMode $false -DredFaults $true -CardHotspots $true -MeshPhases $true -GpuSampleEvery 4 -BatchArgs $true -MeshOutputMB 512 -BudgetMB 2048 -Census $true -Owners $true -TargetExe 'X:\fixture.exe' -Seconds 120 -DiagnosticsDir 'X:\logs'
@@ -392,6 +396,19 @@ if ($SelfTest) {
     foreach ($key in $batchOptions.More.Keys) {
         if ($meshWaveOptions.More[$key] -ne $batchOptions.More[$key]) {
             throw "I7.0 mesh wave unexpectedly changed $key"
+        }
+    }
+    if ($parallelArgsOptions.More.VICTORY_MESH_PARALLEL_ARGS -ne '1' -or
+        $batchOptions.More.ContainsKey('VICTORY_MESH_PARALLEL_ARGS') -or
+        $parallelArgsOptions.More.Count -ne ($batchOptions.More.Count + 1) -or
+        $parallelArgsOptions.MaxSeconds -ne $batchOptions.MaxSeconds -or
+        $parallelArgsOptions.MinFreeGB -ne $batchOptions.MinFreeGB -or
+        $parallelArgsOptions.GuardPollSeconds -ne $batchOptions.GuardPollSeconds) {
+        throw 'I7.1 parallel argument generator must differ from I5.8 by one GPU flag only.'
+    }
+    foreach ($key in $batchOptions.More.Keys) {
+        if ($parallelArgsOptions.More[$key] -ne $batchOptions.More[$key]) {
+            throw "I7.1 parallel mesh arguments unexpectedly changed $key"
         }
     }
     if ($workOptions.MaxSeconds -ne 120 -or $workOptions.MinFreeGB -ne $expectedMinFreeGB -or
@@ -697,6 +714,7 @@ $metadata = @(
     "I5.8 batched GPU mesh arguments: $([bool]$MeshBatchArgs)",
     "I6.0 batched GPU zero-work count gate: $([bool]$MeshBatchCountGate)",
     "I7.0 multi-indirect mesh wave: $([bool]$MeshWave)",
+    "I7.1 parallel batched mesh argument generator: $([bool]$MeshParallelArgs)",
     "I5.9 GPU mesh work census and F9/F10 markers: $([bool]$MeshWorkCensus)",
     "I6.1 emitted mesh command census, automatic fingerprints, no markers: $([bool]$MeshCommands)",
     'I4.6 free-RAM watchdog limit (MiB): 500',
@@ -785,6 +803,9 @@ if ($Run -and $MeshBatchCountGate -and (-not $MeshBatchArgs -or $MeshCountGate -
 }
 if ($Run -and $MeshWave -and (-not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $MeshCountGate -or $MeshBatchCountGate -or $MeshArgsSharedRead -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshWorkCensus -or $MeshCommands)) {
     throw 'I7.0 -MeshWave requires 120 seconds, Safe, DRED faults-only, 512-MiB mesh output and batched arguments, without other GPU experiments.'
+}
+if ($Run -and $MeshParallelArgs -and (-not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $MeshCountGate -or $MeshBatchCountGate -or $MeshWave -or $MeshArgsSharedRead -or $PixCapture -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshWorkCensus -or $MeshCommands)) {
+    throw 'I7.1 -MeshParallelArgs requires 120-second Safe + DRED faults-only + I5.8 512-MiB mesh with no other GPU experiments.'
 }
 if ($Run -and $MeshWorkCensus -and (-not $DredFaults -or $Performance -or $WprTraceGuard -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases)) {
     throw '-MeshWorkCensus requires Safe + -DredFaults without GPU timestamp, WPR or Performance experiments.'
@@ -929,6 +950,7 @@ if ($MeshOutputMB -ne 64) { $mode += " + I5.7 mesh output $MeshOutputMB MiB" }
 if ($MeshBatchArgs) { $mode += ' + I5.8 batched GPU mesh arguments' }
 if ($MeshBatchCountGate) { $mode += ' + I6.0 batched zero-work count gate' }
 if ($MeshWave) { $mode += ' + I7.0 multi-indirect mesh wave' }
+if ($MeshParallelArgs) { $mode += ' + I7.1 parallel batched argument generator' }
 if ($MeshWorkCensus) { $mode += ' + I5.9 GPU work census + manual prologue markers' }
 if ($MeshCommands) { $mode += ' + I6.1 emitted mesh command census + automatic frame fingerprints' }
 Write-Host "Launching at 1280x720 (Series S, $mode, MipDrop 3), capped at $MaxSeconds seconds."
@@ -948,7 +970,7 @@ $launch = New-Cp02eLaunchOptions -FastMode ([bool]$Performance) -Grid1M ([bool]$
     -Census ([bool]($MemoryDiagnostics -or $OwnerCensus -or $PressureMap)) -Policy ([bool]$MemoryPolicy) `
     -Covering ([bool]$CoveringWindows) -Owners ([bool]$OwnerCensus) -Pressure ([bool]$PressureMap) `
     -Heap ([bool]$HeapBoundary) `
-    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
+    -TraceGuard ([bool]$WprTraceGuard) -DredFaults ([bool]$DredFaults) -CardSpans ([bool]$GpuSpans) -CardHotspots ([bool]$GpuHotspots) -MeshPhases ([bool]$GpuMeshPhases) -GpuSampleEvery $GpuSampleEvery -TargetComputeHash $TargetComputeHash -D3D12BackgroundOff ([bool]$D3D12BackgroundOff) -GpuEmptyControls ([bool]$GpuEmptyControls) -GpuNullCompute ([bool]$GpuNullCompute) -MeshArgsSharedRead ([bool]$MeshArgsSharedRead) -PixGpuCapturerDll $PixDllPath -PixAutoAfterSeconds $PixAutoAfterSeconds -PixAutoFramePath $pixAutoFramePath -CountGate ([bool]$MeshCountGate) -BatchArgs ([bool]$MeshBatchArgs) -BatchCountGate ([bool]$MeshBatchCountGate) -MeshWave ([bool]$MeshWave) -MeshParallelArgs ([bool]$MeshParallelArgs) -WorkCensus ([bool]$MeshWorkCensus) -MeshCommands ([bool]$MeshCommands) -MeshOutputMB $MeshOutputMB `
     -BudgetMB $WindowBudgetMB -TargetExe $GameExe `
     -Seconds $MaxSeconds -DiagnosticsDir $LogDir
 & $play @launch

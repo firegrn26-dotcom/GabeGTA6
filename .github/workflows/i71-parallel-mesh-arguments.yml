@@ -1,0 +1,55 @@
+name: I7.1 Parallel Mesh Arguments
+
+on:
+  push:
+    branches: [diag-cp02i-i71-parallel-mesh-arguments]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i71:
+    name: Windows tests and GTX 1080 Ti I7.1 single-ZIP build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify parallel mesh argument layout (no game)
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          i71_parallel_arg_lanes_match_serial_i58_slots_without_overlap
+          -- --nocapture --test-threads=1
+      - name: Compile all mesh argument HLSL variants with D3DCompiler
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          baseline_count_gate_and_batched_args_shaders_compile_with_d3dcompiler
+          -- --nocapture --test-threads=1
+      - name: Check diagnostics build
+        run: cargo clippy --locked -p victory-gpu --all-features --all-targets -- -D warnings
+      - name: Validate user-facing PowerShell launchers (no game)
+        shell: pwsh
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+      - name: Build I7.1 diagnostic host
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Install DirectX Agility SDK next to host
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Stage diagnostic executable and scripts without game resources
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I71-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+      # Artifacts wrap the staged directory in exactly one ZIP.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I71-Windows
+          path: GabeGTA6-I71-windows/
