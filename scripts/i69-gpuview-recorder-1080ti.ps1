@@ -157,7 +157,10 @@ try {
         # Set it empty explicitly to start; use NORMAL explicitly to stop.
         Assert-NoExistingGpuViewSessions
         'Starting GPUView Log.cmd (normal detail) ...' | Add-Content -LiteralPath $cmdLogPath
-        & cmd.exe /d /c 'set "TLOG=" & call Log.cmd' 2>&1 |
+        # Merge xperf stderr inside CMD. PowerShell 5.1 with
+        # ErrorActionPreference=Stop can otherwise throw NativeCommandError
+        # before we inspect and clean up a partially started trace.
+        & cmd.exe /d /c 'set "TLOG=" & call Log.cmd 2>&1' |
             Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
         $startCode = $LASTEXITCODE
         $activeAfterStart = @(Get-ActiveGpuViewSessions)
@@ -178,7 +181,7 @@ try {
             if ($recording) {
                 'Stopping GPUView Log.cmd and merging ETL ...' |
                     Add-Content -LiteralPath $cmdLogPath
-                & cmd.exe /d /c 'set "TLOG=NORMAL" & call Log.cmd' 2>&1 |
+                & cmd.exe /d /c 'set "TLOG=NORMAL" & call Log.cmd 2>&1' |
                     Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
                 $stopCode = $LASTEXITCODE
                 $remaining = @(Get-ActiveGpuViewSessions)
@@ -218,7 +221,7 @@ try {
         # our session(s) active. Use the STOP branch, never start again.
         try {
             Push-Location -LiteralPath $staged
-            & cmd.exe /d /c 'set "TLOG=NORMAL" & call Log.cmd' 2>&1 |
+            & cmd.exe /d /c 'set "TLOG=NORMAL" & call Log.cmd 2>&1' |
                 Out-File -LiteralPath $cmdLogPath -Append -Encoding UTF8
             Pop-Location
             $remaining = @(Get-ActiveGpuViewSessions)
