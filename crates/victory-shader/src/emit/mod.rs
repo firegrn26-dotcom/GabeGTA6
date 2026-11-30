@@ -361,6 +361,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Statically addressed shader table slots and the null descriptor type
+    /// that DXIL declares for each of them (SRV, UAV, buffer or texture).
+    pub table_views: Vec<TableView>,
     /// A mesh program translated as a compute program, for a host without
     /// mesh shaders (`set_mesh_as_compute`): where it puts its exports.
     pub mesh_compute: Option<MeshCompute>,
@@ -427,6 +430,19 @@ pub struct UserData {
     pub root: RootType,
     /// Dword within the parameter.
     pub dword: u32,
+}
+
+/// One table descriptor loaded at a constant offset and the DXIL resource
+/// properties (`dx.types.ResourceProperties`) the shader annotates it with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableView {
+    /// Root parameter index of the descriptor table.
+    pub slot: u8,
+    /// Dword offset of the descriptor within the table.
+    pub dword: u32,
+    /// Resource kind and flags (UAV bit `0x1000`) in `.0`; component
+    /// type/count or structure stride in `.1`.
+    pub props: (u32, u32),
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console
@@ -923,6 +939,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        table_views: l.table_views,
         mesh_compute: l.mesh_compute,
     };
     Ok((shader, wave_size))
@@ -1793,6 +1810,7 @@ mod tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_views: Vec::new(),
             root_indexed_views: Vec::new(),
             mesh_compute: None,
         };
@@ -1806,6 +1824,7 @@ mod tests {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                table_views: Vec::new(),
                 root_indexed_views: Vec::new(),
                 mesh_compute: None,
             })
@@ -2667,6 +2686,7 @@ mod tests {
             root_cbvs: l.root_cbvs,
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
+            table_views: Vec::new(),
             root_indexed_views: Vec::new(),
             mesh_compute: None,
         };
@@ -2803,6 +2823,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                table_views: Vec::new(),
                 root_indexed_views: Vec::new(),
                 mesh_compute: None,
             };
@@ -2951,6 +2972,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                table_views: Vec::new(),
                 root_indexed_views: Vec::new(),
                 mesh_compute: None,
             };
@@ -3368,6 +3390,7 @@ mod barycentric_tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_views: Vec::new(),
             root_indexed_views: Vec::new(),
             mesh_compute: None,
         };

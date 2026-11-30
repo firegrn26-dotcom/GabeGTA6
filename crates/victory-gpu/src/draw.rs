@@ -1700,7 +1700,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = self.tables(list, &t.tables, p, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -4148,26 +4148,67 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    /// Mirrors a used table entry in place and prepares its resource for the
+    /// draw. Returns `true` if the mirror was refused because the slot already
+    /// holds a typed null of another kind (so the table must be made afresh).
+    fn table_entry(
+        &self,
+        list: &HostList,
+        u: &UsedResource,
+        p: &HostPipeline,
+        compute: bool,
+    ) -> bool {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-            return;
+            return false;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
         let Some(heap) = self.heap_of(handle) else {
-            return;
+            return false;
         };
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
-            return;
+            return false;
         };
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
-            // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
-            } else {
-                host.slot_tabled(index);
+        match host.mirror_for_draw(index, handle, table_view_props(p, u.slot, u.table_offset_dwords)) {
+            crate::descriptor::host::Mirror::Refused => return true,
+            crate::descriptor::host::Mirror::Done(Some(view)) => {
+                readable(list, u.kind, &view);
+                // Up to date by this draw: not the texture pass's to make.
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                } else {
+                    host.slot_tabled(index);
+                }
             }
+            crate::descriptor::host::Mirror::Done(None) => {}
         }
+        false
+    }
+
+    /// A table slot the shaders annotate but no used-resource entry names
+    /// (a later element of a descriptor range): a typed null when the title
+    /// has no view there. Slots with a view are left as before; making one
+    /// here would skip what `readable` does for it. Returns `true` if the
+    /// mirror was refused because the slot already holds a typed null of
+    /// another kind.
+    fn table_view_entry(&self, slot: u8, dword: u32, p: &HostPipeline, compute: bool) -> bool {
+        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return false;
+        };
+        let handle = table + u64::from(dword) * 4;
+        let Some(heap) = self.heap_of(handle) else {
+            return false;
+        };
+        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+            return false;
+        };
+        if crate::descriptor::view(handle).is_some() {
+            return false;
+        }
+        let props = table_view_props(p, slot, dword);
+        matches!(
+            host.mirror_for_draw(index, handle, props),
+            crate::descriptor::host::Mirror::Refused
+        )
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4185,6 +4226,7 @@ impl State {
         &mut self,
         list: &HostList,
         plan: &TablePlan,
+        p: &HostPipeline,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
@@ -4206,7 +4248,18 @@ impl State {
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
-                self.table_entry(list, &group.entries[e], compute);
+                if self.table_entry(list, &group.entries[e], p, compute) {
+                    fresh[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
+                }
+            }
+        }
+        for stage in &p.stages {
+            for view in &stage.translated().host.table_views {
+                if !selected_slot(&fresh, view.slot)
+                    && self.table_view_entry(view.slot, view.dword, p, compute)
+                {
+                    fresh[usize::from(view.slot / 64)] |= 1u64 << (view.slot % 64);
+                }
             }
         }
         let mut made = Few::default();
@@ -4259,6 +4312,9 @@ impl State {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
+                    if let Some((kind, more)) = table_view_props(p, slot, k * 8) {
+                        h.add([kind, more, 0]);
+                    }
                 }
                 (table, n, h.0)
             };
@@ -4345,6 +4401,7 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let props = table_view_props(p, slot, k * 8);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
@@ -4413,7 +4470,7 @@ impl State {
                         host.constant_at(index, &buffer, gpu, size);
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        host.make_at(index, &view, props);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -4435,7 +4492,7 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        make_null(host, index, props);
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
@@ -4490,6 +4547,7 @@ impl State {
     /// builds).
     #[cfg(feature = "diagnostics")]
     fn reads(&self, compute: bool) -> Vec<String> {
+        use std::fmt::Write;
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return vec!["no host pipeline".into()];
         };
@@ -4500,7 +4558,16 @@ impl State {
                 let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
                     (RootType::Table, Some(Root::Table(table))) => {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        describe(crate::descriptor::view(handle).as_ref())
+                        let mut what = describe(crate::descriptor::view(handle).as_ref());
+                        // What an empty slot here gets: a null of the kind the
+                        // shaders annotate, or the plain null 2D view.
+                        match table_view_props(p, u.slot, u.table_offset_dwords) {
+                            Some((kind, more)) => {
+                                let _ = write!(what, " [annotated {kind:#x} {more:#x}]");
+                            }
+                            None => what.push_str(" [not annotated]"),
+                        }
+                        what
                     }
                     (root, _) => format!("{root:?}"),
                 };
@@ -5175,6 +5242,35 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let signature = signature?;
     made.push(((kind, stride), signature.clone()));
     Some(signature)
+}
+
+/// The DXIL resource properties the bound pipeline's shaders annotate table
+/// slot `(slot, dword)` with, preferring UAV annotations when stages disagree.
+fn table_view_props(p: &HostPipeline, slot: u8, dword: u32) -> Option<(u32, u32)> {
+    let mut best: Option<(u32, u32)> = None;
+    for stage in &p.stages {
+        let views = &stage.translated().host.table_views;
+        if let Ok(i) = views.binary_search_by_key(&(slot, dword), |v| (v.slot, v.dword)) {
+            let props = views[i].props;
+            best = Some(match best {
+                Some(cur) => {
+                    let key = |x: (u32, u32)| (x.0 & 0x1000 != 0, x);
+                    if key(props) > key(cur) { props } else { cur }
+                }
+                None => props,
+            });
+        }
+    }
+    best
+}
+
+/// Writes a typed null matching `props` at dynamic slot `index`, falling back
+/// to the default null view when `props` is absent or unmapped.
+fn make_null(host: &crate::descriptor::host::HostHeap, index: u32, props: Option<(u32, u32)>) {
+    match props.and_then(crate::descriptor::host::null_desc_for_props) {
+        Some(desc) => host.make_typed_null(index, &desc),
+        None => host.make_null(index),
+    }
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data

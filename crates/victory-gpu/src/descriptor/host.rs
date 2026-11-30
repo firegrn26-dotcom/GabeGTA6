@@ -13,6 +13,14 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+/// Result of mirroring an in-place table descriptor. A typed-null conflict
+/// must use a fresh table so commands already recorded keep their view type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Mirror {
+    Done(Option<View>),
+    Refused,
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -147,6 +155,9 @@ pub(crate) struct HostHeap {
     written: Vec<std::sync::atomic::AtomicU32>,
     /// The record (view index and generation) each slot was last made from.
     made: Made,
+    /// Shader annotations of currently empty mirrored slots. The per-slot
+    /// `made` lock guards updates; this lock only protects the sparse map.
+    typed_nulls: Mutex<std::collections::HashMap<u32, (u32, u32)>>,
     /// The same for a slot whose descriptor is made and stays (else 0): what
     /// [`HostHeap::mirror`] asks first, without the lock. Changed under it.
     quick: Vec<std::sync::atomic::AtomicU64>,
@@ -1758,6 +1769,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             made: Made::new(count as usize),
+            typed_nulls: Mutex::default(),
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
@@ -2806,10 +2818,13 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
-    pub(crate) fn make_at(&self, index: u32, view: &View) {
+    pub(crate) fn make_at(&self, index: u32, view: &View, null_props: Option<(u32, u32)>) {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
-            null_for(view, self.at(index));
+            match null_props.and_then(null_desc_for_props) {
+                Some(desc) => write_null(&desc, self.at(index)),
+                None => null_for(view, self.at(index)),
+            }
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
@@ -2884,6 +2899,18 @@ impl HostHeap {
             self.null_sampler(index);
         } else {
             null_view(self.at(index));
+            self.put(index);
+        }
+        self.clear_twin(index);
+        self.keep(index, None);
+    }
+
+    /// A fresh dynamic table can bind a null of the type declared by DXIL.
+    pub(crate) fn make_typed_null(&self, index: u32, desc: &NullDesc) {
+        if self.sampler {
+            self.null_sampler(index);
+        } else {
+            write_null(desc, self.at(index));
             self.put(index);
         }
         self.clear_twin(index);
@@ -3270,6 +3297,33 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        match self.mirror_slot(index, handle, for_draw, None) {
+            Mirror::Done(view) => view,
+            Mirror::Refused => None,
+        }
+    }
+
+    /// As [`HostHeap::mirror`] for a draw or dispatch, placing a typed null
+    /// descriptor matching `null_props` when the title slot has no view (or its
+    /// view cannot be made on the host). Returns [`Mirror::Refused`] under the
+    /// slot lock without touching the slot if it already holds a typed null of
+    /// another kind, so the caller can give the table fresh dynamic slots.
+    pub(crate) fn mirror_for_draw(
+        &self,
+        index: u32,
+        handle: u64,
+        null_props: Option<(u32, u32)>,
+    ) -> Mirror {
+        self.mirror_slot(index, handle, true, null_props)
+    }
+
+    fn mirror_slot(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        null_props: Option<(u32, u32)>,
+    ) -> Mirror {
         if index >= self.count {
             // The initial heap-cap warning only says how many slots the
             // title allocated. This counts slots that a command actually
@@ -3296,7 +3350,7 @@ impl HostHeap {
                     "title slot past the host heap"
                 );
             }
-            return None;
+            return Mirror::Done(None);
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -3311,12 +3365,34 @@ impl HostHeap {
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
         {
-            return Some(view);
+            return Mirror::Done(Some(view));
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
+            if for_draw
+                && !self.sampler
+                && let Some(props) = null_props
+                && let Some(desc) = null_desc_for_props(props)
+            {
+                let mut types = self.typed_nulls.lock().unwrap_or_else(|e| e.into_inner());
+                if types.get(&index).is_some_and(|&old| old != props) {
+                    return Mirror::Refused;
+                }
+                types.insert(index, props);
+                drop(types);
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                self.make_typed_null(index, &desc);
+                let _ = self.note_buffer(index, None, false);
+                return Mirror::Done(None);
+            }
+            // An unannotated draw cannot safely replace an earlier typed
+            // null while that draw may still be executing on the GPU.
+            if self.typed_nulls.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&index) {
+                return Mirror::Done(None);
+            }
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if shown != 0 {
@@ -3328,8 +3404,9 @@ impl HostHeap {
                 // Left for later and stale since: out of the sets and the stride table.
                 let _ = self.note_buffer(index, None, false);
             }
-            return None;
+            return Mirror::Done(None);
         };
+        self.typed_nulls.lock().unwrap_or_else(|e| e.into_inner()).remove(&index);
         if shown != key {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
@@ -3361,7 +3438,7 @@ impl HostHeap {
                     KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    return Mirror::Done(Some(view));
                 }
                 // And of another texture that can stand for it
                 // ([`keep_shown`]): black, then grey for a frame or two is
@@ -3372,7 +3449,7 @@ impl HostHeap {
                     if kept {
                         drop(held);
                         self.unmake_stale(index, stale);
-                        return Some(view);
+                        return Mirror::Done(Some(view));
                     }
                 }
             }
@@ -3392,7 +3469,7 @@ impl HostHeap {
                 if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
                     drop(held);
                     self.unmake_stale(index, stale);
-                    return Some(view);
+                    return Mirror::Done(Some(view));
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
@@ -3415,7 +3492,7 @@ impl HostHeap {
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
-                return Some(view);
+                return Mirror::Done(Some(view));
             }
             #[cfg(feature = "diagnostics")]
             if !self.sampler && is_texture_view(&view) {
@@ -3440,7 +3517,7 @@ impl HostHeap {
             drop(held);
             self.unmake_stale(index, stale);
         }
-        Some(view)
+        Mirror::Done(view)
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -3505,7 +3582,6 @@ impl HostHeap {
             let host = crate::shadow::find(address, len.max(1)).map(|s| s.gpu(address));
             text.push_str(&format!(" title {address:#x}+{len:#x} host {host:#x?}"));
         }
-        Some(text)
     }
 }
 
@@ -5116,10 +5192,293 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+/// An R32 DXGI format compatible with the DXIL component type in `props1`'s
+/// low byte (signed integer, unsigned integer, or float).
+fn comp_format(props1: u32) -> DXGI_FORMAT {
+    match props1 & 0xFF {
+        2 | 4 | 6 => DXGI_FORMAT_R32_SINT,
+        1 | 3 | 5 | 7 => DXGI_FORMAT_R32_UINT,
+        _ => DXGI_FORMAT_R32_FLOAT,
+    }
+}
+
+/// Maps a DXIL `ResourceProperties` pair (`props`: resource kind in `props.0`
+/// low byte, UAV bit `0x1000`, component type or structure stride in
+/// `props.1`) to a matching null descriptor description. Returns `None` for
+/// kinds with no view descriptor (samplers, unknown kinds, or MSAA UAVs).
+pub(crate) fn null_desc_for_props(props: (u32, u32)) -> Option<NullDesc> {
+    let kind = props.0 & 0xFF;
+    let uav = props.0 & 0x1000 != 0;
+    if uav {
+        let desc = match kind {
+            1 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_UAV { MipSlice: 0 },
+                },
+            },
+            2 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV {
+                        MipSlice: 0,
+                        PlaneSlice: 0,
+                    },
+                },
+            },
+            4 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_UAV {
+                        MipSlice: 0,
+                        FirstWSlice: 0,
+                        WSize: 1,
+                    },
+                },
+            },
+            6 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture1DArray: D3D12_TEX1D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
+                    },
+                },
+            },
+            5 | 7 | 9 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: 0,
+                        FirstArraySlice: 0,
+                        ArraySize: 1,
+                        PlaneSlice: 0,
+                    },
+                },
+            },
+            10 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: comp_format(props.1),
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                    },
+                },
+            },
+            11 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            },
+            12 => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 1,
+                        StructureByteStride: if props.1 > 0 { props.1 } else { 4 },
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_NONE,
+                    },
+                },
+            },
+            _ => return None,
+        };
+        return Some(NullDesc::Uav(desc));
+    }
+    if kind == 13 {
+        return Some(NullDesc::Cbv);
+    }
+    let srv = |format, dim, anon| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: dim,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: anon,
+    };
+    let desc = match kind {
+        1 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        2 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        3 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE2DMS,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMS: D3D12_TEX2DMS_SRV::default(),
+            },
+        ),
+        4 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        5 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURECUBE,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCube: D3D12_TEXCUBE_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        6 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1DArray: D3D12_TEX1D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        7 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        8 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV {
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                },
+            },
+        ),
+        9 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MipLevels: 1,
+                    NumCubes: 1,
+                    ..Default::default()
+                },
+            },
+        ),
+        10 => srv(
+            comp_format(props.1),
+            D3D12_SRV_DIMENSION_BUFFER,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                    ..Default::default()
+                },
+            },
+        ),
+        11 => srv(
+            DXGI_FORMAT_R32_TYPELESS,
+            D3D12_SRV_DIMENSION_BUFFER,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        ),
+        12 => srv(
+            DXGI_FORMAT_UNKNOWN,
+            D3D12_SRV_DIMENSION_BUFFER,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    NumElements: 1,
+                    StructureByteStride: if props.1 > 0 { props.1 } else { 4 },
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                    ..Default::default()
+                },
+            },
+        ),
+        _ => return None,
+    };
+    Some(NullDesc::Srv(desc))
+}
+
+/// Writes `desc` as a null descriptor at host heap slot `at`.
+fn write_null(desc: &NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    match desc {
+        NullDesc::Srv(d) => {
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(d), at)
+            };
+        }
+        NullDesc::Uav(d) => {
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(d),
+                    at,
+                )
+            };
+        }
+        NullDesc::Cbv => {
+            let d = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null CBV.
+            unsafe { host.device.CreateConstantBufferView(Some(&d), at) };
+        }
+    }
+}
+
 /// A view that reads zeros, for slots whose view the host cannot make.
-/// shortcut: slots with no view at all (kind unknown) get this null 2D
-/// view; null buffer views there did not stop the world's low-address
-/// page faults (2026-11-24, run w10), so they are not the cause.
+/// shortcut: slots with no view at all get this null 2D view unless a
+/// shader annotates the slot (`table_views`, then a null of that kind);
+/// untyped null buffer views there did not stop the world's low-address
+/// page faults (2026-11-24, run w10), so they alone are not the cause.
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -6338,6 +6697,334 @@ void main() { result.Store(0, value); }
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn unmakeable_view_takes_typed_null_annotated_by_a_later_draw() {
+        let mut title = [0u32; 8];
+        let handle = title.as_mut_ptr() as u64;
+        // Explicit Texture1D SRV with a null resource: host `make` returns None.
+        let tex1d = [
+            DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+            D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        super::super::create_srv(std::ptr::null(), std::ptr::null(), &tex1d, handle);
+
+        let tex2d_props = (2, 0x409);
+        let raw_uav_props = (11 | 0x1000, 0);
+        let mut state = SlotState::Null;
+
+        // 1. First mirror outside a draw gets the title's own-dimension null.
+        let (view, write, _) = mirror_slot_state(&mut state, false, handle, false, None, |_| None);
+        assert_eq!(view, Some(View::Shader(0, Some(tex1d))));
+        assert!(matches!(write, SlotWrite::ViewNull));
+        assert!(matches!(state, SlotState::ViewNull(_, None)));
+        #[cfg(feature = "diagnostics")]
+        assert!(
+            describe_slot_state(state)
+                .as_deref()
+                .is_some_and(|s| s.ends_with(" -> null"))
+        );
+
+        // 2. A later draw annotating Texture2D SRV replaces that null with a
+        // Texture2D typed null.
+        let (view, write, _) =
+            mirror_slot_state(&mut state, false, handle, true, Some(tex2d_props), |_| None);
+        assert_eq!(view, Some(View::Shader(0, Some(tex1d))));
+        assert!(
+            matches!(
+                write,
+                SlotWrite::TypedNull(NullDesc::Srv(d))
+                    if d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D
+            ),
+            "expected Texture2D typed null write, got {write:?}"
+        );
+        assert!(matches!(state, SlotState::ViewNull(_, Some((2, 0x409)))));
+        #[cfg(feature = "diagnostics")]
+        assert!(
+            describe_slot_state(state)
+                .as_deref()
+                .is_some_and(|s| s.ends_with(" -> null (0x2, 0x409)"))
+        );
+
+        // 3. Repeating the same draw annotation short-circuits with no write.
+        let (_, write, _) =
+            mirror_slot_state(&mut state, false, handle, true, Some(tex2d_props), |_| {
+                panic!("try_make must not run again on the hot path")
+            });
+        assert!(matches!(write, SlotWrite::None));
+
+        // 4. A different draw annotation is refused instead of rewriting in place.
+        let (_, write, _) =
+            mirror_slot_state(&mut state, false, handle, true, Some(raw_uav_props), |_| {
+                panic!("try_make must not run again for the same view key")
+            });
+        assert!(matches!(write, SlotWrite::Refused));
+        assert!(matches!(state, SlotState::ViewNull(_, Some((2, 0x409)))));
+
+        // 5. Same transition when the first draw has no annotation and a later
+        // draw annotates the slot.
+        let mut draw_state = SlotState::Null;
+        let (_, write, _) = mirror_slot_state(&mut draw_state, false, handle, true, None, |_| None);
+        assert!(matches!(write, SlotWrite::ViewNull));
+        assert!(matches!(draw_state, SlotState::ViewNull(_, None)));
+        let (_, write, _) = mirror_slot_state(
+            &mut draw_state,
+            false,
+            handle,
+            true,
+            Some(tex2d_props),
+            |_| None,
+        );
+        assert!(matches!(write, SlotWrite::TypedNull(NullDesc::Srv(_))));
+        assert!(matches!(
+            draw_state,
+            SlotState::ViewNull(_, Some((2, 0x409)))
+        ));
+
+        // 6. A view the host CAN make is never replaced by a null.
+        let mut live_state = SlotState::Null;
+        let (_, write, _) =
+            mirror_slot_state(&mut live_state, false, handle, false, None, |_| Some(None));
+        assert!(matches!(write, SlotWrite::None));
+        assert!(matches!(live_state, SlotState::View(_)));
+        let (_, write, _) = mirror_slot_state(
+            &mut live_state,
+            false,
+            handle,
+            true,
+            Some(tex2d_props),
+            |_| panic!("live view must short-circuit"),
+        );
+        assert!(matches!(write, SlotWrite::None));
+        assert!(matches!(live_state, SlotState::View(_)));
+
+        // 7. End-to-end on a host heap when a D3D12 device is available.
+        let (Some(heap), Some(host)) = (HostHeap::new(false, 4), host()) else {
+            return;
+        };
+        assert_eq!(
+            heap.mirror(0, handle, false),
+            Some(View::Shader(0, Some(tex1d)))
+        );
+        assert!(matches!(
+            heap.made.lock().unwrap()[0],
+            SlotState::ViewNull(_, None)
+        ));
+        assert_eq!(
+            heap.mirror_for_draw(0, handle, Some(tex2d_props)),
+            Mirror::Done(Some(View::Shader(0, Some(tex1d))))
+        );
+        assert!(matches!(
+            heap.made.lock().unwrap()[0],
+            SlotState::ViewNull(_, Some((2, 0x409)))
+        ));
+        #[cfg(feature = "diagnostics")]
+        assert!(
+            heap.describe_slot(0)
+                .as_deref()
+                .is_some_and(|s| s.ends_with(" -> null (0x2, 0x409)"))
+        );
+        // SAFETY: live host device.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn typed_null_refusal_and_unannotated_mirrors() {
+        let mut title = [0u32; 8];
+        let handle = title.as_mut_ptr() as u64;
+        let tex2d = (2, 0x409);
+        let raw_uav = (11 | 0x1000, 0);
+
+        // 1. Default Null state accepts a typed null with no refusal.
+        let mut state = SlotState::Null;
+        let (view, write, keep) =
+            mirror_slot_state(&mut state, false, handle, true, Some(tex2d), |_| None);
+        assert!(view.is_none());
+        assert!(matches!(write, SlotWrite::TypedNull(NullDesc::Srv(_))));
+        assert!(keep.is_some());
+        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
+
+        // 2. Same kind short-circuits with no write and no refusal.
+        let (view, write, keep) =
+            mirror_slot_state(&mut state, false, handle, true, Some(tex2d), |_| None);
+        assert!(view.is_none());
+        assert!(matches!(write, SlotWrite::None));
+        assert!(keep.is_none());
+        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
+
+        // 3. Different kind on the same empty slot refuses without writing or
+        // changing state.
+        let (view, write, keep) =
+            mirror_slot_state(&mut state, false, handle, true, Some(raw_uav), |_| None);
+        assert!(view.is_none());
+        assert!(matches!(write, SlotWrite::Refused));
+        assert!(keep.is_none());
+        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
+
+        // 4. An unannotated draw and a non-draw mirror both leave TypedNull
+        // untouched with no write.
+        let (_, write, keep) = mirror_slot_state(&mut state, false, handle, true, None, |_| None);
+        assert!(matches!(write, SlotWrite::None));
+        assert!(keep.is_none());
+        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
+
+        let (_, write, keep) = mirror_slot_state(&mut state, false, handle, false, None, |_| None);
+        assert!(matches!(write, SlotWrite::None));
+        assert!(keep.is_none());
+        assert_eq!(state, SlotState::TypedNull(tex2d.0, tex2d.1));
+
+        // 5. Once the title writes a real view over the empty slot, mirroring
+        // is not refused and builds the view.
+        let tex1d = [
+            DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+            D3D12_SRV_DIMENSION_TEXTURE1D.0 as u32,
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        super::super::create_srv(std::ptr::null(), std::ptr::null(), &tex1d, handle);
+        let (view, write, _) =
+            mirror_slot_state(&mut state, false, handle, true, Some(raw_uav), |_| {
+                Some(None)
+            });
+        assert_eq!(view, Some(View::Shader(0, Some(tex1d))));
+        assert!(matches!(write, SlotWrite::None));
+        assert!(matches!(state, SlotState::View(_)));
+
+        // A slot holding a real host view is never refused or replaced.
+        let (_, write, _) = mirror_slot_state(&mut state, false, handle, true, Some(tex2d), |_| {
+            panic!("live view must short-circuit")
+        });
+        assert!(matches!(write, SlotWrite::None));
+        assert!(matches!(state, SlotState::View(_)));
+
+        // 6. Unmakeable view: ViewNull(key, None) upgrades on first annotation,
+        // same kind short-circuits, different kind refuses, and None leaves it
+        // alone.
+        let mut unmakeable = SlotState::Null;
+        let (_, write, _) =
+            mirror_slot_state(&mut unmakeable, false, handle, false, None, |_| None);
+        assert!(matches!(write, SlotWrite::ViewNull));
+        assert!(matches!(unmakeable, SlotState::ViewNull(_, None)));
+
+        let (_, write, _) =
+            mirror_slot_state(&mut unmakeable, false, handle, true, Some(tex2d), |_| None);
+        assert!(matches!(write, SlotWrite::TypedNull(NullDesc::Srv(_))));
+        assert!(matches!(unmakeable, SlotState::ViewNull(_, Some(p)) if p == tex2d));
+
+        let (_, write, _) =
+            mirror_slot_state(&mut unmakeable, false, handle, true, Some(tex2d), |_| {
+                panic!("same kind must short-circuit")
+            });
+        assert!(matches!(write, SlotWrite::None));
+
+        let (_, write, keep) =
+            mirror_slot_state(&mut unmakeable, false, handle, true, Some(raw_uav), |_| {
+                panic!("refusal must not call try_make")
+            });
+        assert!(matches!(write, SlotWrite::Refused));
+        assert!(keep.is_none());
+        assert!(matches!(unmakeable, SlotState::ViewNull(_, Some(p)) if p == tex2d));
+
+        for for_draw in [true, false] {
+            let (_, write, keep) =
+                mirror_slot_state(&mut unmakeable, false, handle, for_draw, None, |_| {
+                    panic!("unannotated mirror must leave ViewNull alone")
+                });
+            assert!(matches!(write, SlotWrite::None));
+            assert!(keep.is_none());
+            assert!(matches!(unmakeable, SlotState::ViewNull(_, Some(p)) if p == tex2d));
+        }
+
+        // Once the title writes a different view record there, mirroring is not
+        // refused.
+        super::super::create_cbv(std::ptr::null(), &[0x2000, 0, 256, 0], handle);
+        let (view, write, _) =
+            mirror_slot_state(&mut unmakeable, false, handle, true, Some(raw_uav), |_| {
+                Some(None)
+            });
+        assert_eq!(view, Some(View::Constant(0x2000, 256)));
+        assert!(matches!(write, SlotWrite::None));
+        assert!(matches!(unmakeable, SlotState::View(_)));
+
+        // 7. End-to-end on a host heap when a D3D12 device is available.
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let mut empty = [0u32; 8];
+        let empty_handle = empty.as_mut_ptr() as u64;
+        assert_eq!(
+            heap.mirror_for_draw(0, empty_handle, Some(tex2d)),
+            Mirror::Done(None)
+        );
+        assert_eq!(
+            heap.made.lock().unwrap()[0],
+            SlotState::TypedNull(tex2d.0, tex2d.1)
+        );
+        assert_eq!(
+            heap.mirror_for_draw(0, empty_handle, Some(tex2d)),
+            Mirror::Done(None)
+        );
+        assert_eq!(
+            heap.mirror_for_draw(0, empty_handle, Some(raw_uav)),
+            Mirror::Refused
+        );
+        assert_eq!(
+            heap.made.lock().unwrap()[0],
+            SlotState::TypedNull(tex2d.0, tex2d.1)
+        );
+        assert_eq!(
+            heap.mirror_for_draw(0, empty_handle, None),
+            Mirror::Done(None)
+        );
+        assert_eq!(heap.mirror(0, empty_handle, false), None);
+        assert_eq!(
+            heap.made.lock().unwrap()[0],
+            SlotState::TypedNull(tex2d.0, tex2d.1)
+        );
+        assert_eq!(
+            heap.mirror_for_draw(heap.count(), empty_handle, Some(raw_uav)),
+            Mirror::Done(None)
+        );
+
+        let mut view_slot = [0u32; 8];
+        let view_handle = view_slot.as_mut_ptr() as u64;
+        super::super::create_srv(std::ptr::null(), std::ptr::null(), &tex1d, view_handle);
+        assert_eq!(
+            heap.mirror_for_draw(1, view_handle, Some(tex2d)),
+            Mirror::Done(Some(View::Shader(0, Some(tex1d))))
+        );
+        assert_eq!(
+            heap.mirror_for_draw(1, view_handle, Some(tex2d)),
+            Mirror::Done(Some(View::Shader(0, Some(tex1d))))
+        );
+        assert_eq!(
+            heap.mirror_for_draw(1, view_handle, Some(raw_uav)),
+            Mirror::Refused
+        );
+        assert!(matches!(
+            heap.made.lock().unwrap()[1],
+            SlotState::ViewNull(_, Some(p)) if p == tex2d
+        ));
+        super::super::create_cbv(std::ptr::null(), &[0x3000, 0, 256, 0], view_handle);
+        assert_eq!(
+            heap.mirror_for_draw(1, view_handle, Some(raw_uav)),
+            Mirror::Done(Some(View::Constant(0x3000, 256)))
+        );
     }
 }
 

@@ -24,10 +24,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The encoding of entries ([`encode`]), part of the key.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, MeshCompute, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, MeshCompute, StaticSampler, TableView, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -195,8 +195,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         "shader.dxil"
     }
     fn version(&self) -> u32 {
-        // The build fingerprint in the input does the versioning.
-        1
+        // Bumped with MAGIC when the encoded HostShader layout changes.
+        2
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -276,7 +276,7 @@ fn cached_by(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -384,6 +384,12 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             }
         }
     }
+    word(&mut out, s.table_views.len() as u32);
+    for view in &s.table_views {
+        for value in [u32::from(view.slot), view.dword, view.props.0, view.props.1] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -467,6 +473,15 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         }),
         _ => return None,
     };
+    let n = r.word()? as usize;
+    let mut table_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        table_views.push(TableView {
+            slot: u8::try_from(r.word()?).ok()?,
+            dword: r.word()?,
+            props: (r.word()?, r.word()?),
+        });
+    }
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -478,6 +493,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        table_views,
             mesh_compute,
         },
         made_by,
@@ -508,6 +524,7 @@ mod tests {
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
+            table_views: vec![TableView { slot: 4, dword: 7, props: (0x1000, 0x11) }],
             root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
                 constant_slot: 2,
@@ -548,7 +565,7 @@ mod tests {
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path()) {
-            std::fs::write(e, b"VSH2 broken").unwrap();
+            std::fs::write(e, b"VSH3 broken").unwrap();
         }
         assert_eq!(cached(&cache, &build, container, translate, false), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
@@ -579,6 +596,7 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+        assert_eq!(decode(b"VSH2"), None);
         // Entries of the encoding before the translator's build was in them.
         let mut v1 = bytes.clone();
         v1[3] = b'1';
