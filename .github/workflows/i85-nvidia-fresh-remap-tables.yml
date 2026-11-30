@@ -1,0 +1,70 @@
+name: I8.5 Pascal Remap Table Snapshots
+
+on:
+  push:
+    branches: [diag-cp02i-i85-remap-table-snapshots]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i85:
+    name: Windows remapped table tests; bounded A/B package
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Shader translation and cache-key tests
+        run: cargo test --locked -p victory-shader --lib
+      - name: I8.4 DXIL validator for remapped descriptor-heap atomics
+        run: >-
+          cargo test --locked -p victory-shader --lib
+          i84_remapped_resource_heap_atomic_shader_validates
+          -- --ignored --nocapture --test-threads=1
+      - name: GPU descriptor and table lifetime tests
+        run: cargo test --locked -p victory-gpu --lib
+      - name: I8.5 WARP remap and restored high-table snapshot boundary
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_D3D12_DEBUG: '1'
+          VICTORY_I84_VIEW_REMAP: '1'
+          VICTORY_I84_VIEW_REMAP_FORCE: '1'
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          i84_warp_physical_heap_preserves_far_title_indices
+          -- --ignored --nocapture --test-threads=1
+      - name: Clippy shader translator
+        run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
+      - name: Clippy GPU translation and diagnostics
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: PowerShell 5.1 launcher self-tests and I8.5 syntax
+        shell: powershell
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+          $tokens = $null; $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\scripts\i85-ab-remap-table-snapshots.ps1), [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+      - name: Build Pascal diagnostic executable
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package host and scripts (no game files, no nested ZIP)
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I85-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          (Get-FileHash target\diag\victory.exe -Algorithm SHA256).Hash |
+            Set-Content -Encoding Ascii "$out\i85-host-sha256.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I85-Windows
+          path: GabeGTA6-I85-windows/

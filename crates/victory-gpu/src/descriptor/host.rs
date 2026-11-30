@@ -1690,6 +1690,13 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// I8.5: on the original I7.8 Pascal profile, half of the 1M-slot physical
+/// heap is reserved for dynamic tables. I8.4 accidentally stopped making
+/// tables at and past that title index afresh: its virtual count became the
+/// full 1,245,184. Those tables must retain the original per-draw snapshot
+/// semantics even when individual title views are remapped sparsely.
+const I85_REFERENCE_TABLE_FLOOR: u32 = PORTABLE_VIEWS / 2;
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
@@ -1917,6 +1924,13 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
         };
+        if remapped {
+            tracing::warn!(
+                snapshot_from = h.fresh_from(),
+                title_slots = h.count,
+                "I8.5 remapped view heaps restore per-draw snapshots of high descriptor tables"
+            );
+        }
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
@@ -2089,6 +2103,19 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The boundary for per-draw descriptor-table snapshots. Do not equate
+    /// virtual title slots with permanently stable physical descriptors:
+    /// I8.4 did so and both Pascal B runs ended in DEVICE_HUNG while their
+    /// I7.8 references completed 120 seconds. This restores an established
+    /// reference behavior; it does not yet prove the GPU hang is fixed.
+    pub(crate) fn fresh_from(&self) -> u32 {
+        if self.i84_remap.is_some() {
+            self.count.min(I85_REFERENCE_TABLE_FLOOR)
+        } else {
+            self.count
+        }
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -5376,6 +5403,7 @@ mod tests {
         let host = HostHeap::new(false, 1_245_184).expect("I8.4 WARP physical descriptor heap");
         let map = host.i84_remap.as_ref().expect("I8.4 map and root SRV");
         assert_eq!(host.count(), 1_245_184);
+        assert_eq!(host.fresh_from(), 500_000, "I8.5 restores I7.8 high descriptor-table snapshots");
         assert_eq!(map.next.load(Acquire), 0, "null-filling physical heap must not allocate title slots");
         assert!(map.pool >= 700_000);
         let a = host.physical_slot(1_200_000);

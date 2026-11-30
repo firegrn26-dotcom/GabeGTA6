@@ -4195,7 +4195,10 @@ impl State {
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                            // A remapped heap retains all virtual title
+                            // slots, but table snapshots must still start
+                            // at the I7.8 physical in-place boundary.
+                            .is_some_and(|host| group.needs_snapshot(heap, host.fresh_from(), table))
                     }),
                     _ => false,
                 };
