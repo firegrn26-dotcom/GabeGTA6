@@ -4247,10 +4247,10 @@ impl State {
         }
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
-            if !selected_slot(&fresh, group.slot) {
-                if self.table_entry(list, &group.entries[e], p, compute) {
-                    fresh[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
-                }
+            if !selected_slot(&fresh, group.slot)
+                && self.table_entry(list, &group.entries[e], p, compute)
+            {
+                fresh[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
             }
         }
         for stage in &p.stages {
