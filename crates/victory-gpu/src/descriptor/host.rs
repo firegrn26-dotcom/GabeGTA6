@@ -124,30 +124,46 @@ impl I84Remap {
     }
 
     fn title_slot(&self, index: u32) -> u32 {
-        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
         let Some(assigned) = self.assigned.get(index as usize) else { return self.spill };
-        let known = assigned.load(Acquire);
-        if known != 0 {
-            return known - 1;
+        const BUSY: u32 = u32::MAX;
+        loop {
+            let known = assigned.load(Acquire);
+            if known == BUSY {
+                std::thread::yield_now();
+                continue;
+            }
+            if known != 0 {
+                return known - 1;
+            }
+            if assigned.compare_exchange(0, BUSY, AcqRel, Acquire).is_ok() {
+                break;
+            }
         }
         let next = self.next.fetch_add(1, AcqRel);
         if next >= self.pool {
+            assigned.store(0, Release);
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(pool = self.pool, "I8.4 remap host slots exhausted: subsequent views read null"));
             return self.spill;
         }
         let physical = 1 + next;
-        match assigned.compare_exchange(0, physical + 1, AcqRel, Acquire) {
-            Ok(_) => {
-                self.store(index, physical);
-                physical
-            }
-            Err(winner) => winner.saturating_sub(1),
-        }
+        self.store(index, physical);
+        assigned.store(physical + 1, Release);
+        physical
     }
 
     fn existing(&self, index: u32) -> Option<u32> {
-        self.assigned.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)
+        const BUSY: u32 = u32::MAX;
+        let assigned = self.assigned.get(index as usize)?;
+        loop {
+            let known = assigned.load(std::sync::atomic::Ordering::Acquire);
+            if known == BUSY {
+                std::thread::yield_now();
+            } else {
+                return known.checked_sub(1);
+            }
+        }
     }
 }
 
@@ -1974,7 +1990,11 @@ impl HostHeap {
                 }
                 while done < end {
                     let n = BLOCK.min(end - done);
-                    host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                    // This initializes *physical* heap addresses, not
+                    // console descriptor indices. Calling `cpu(done)` in
+                    // remap mode would allocate a title slot and then
+                    // overwrite unrelated physical descriptors.
+                    host.device.CopyDescriptorsSimple(n, self.cpu_physical(done), start, kind);
                     done += n;
                 }
             }
@@ -3199,6 +3219,7 @@ impl HostHeap {
         // that any title shader should see through a root descriptor table.
         let physical = match &self.i84_remap {
             Some(r) if index < self.count => r.existing(index).unwrap_or(r.null),
+            Some(r) if index - self.count >= self.dynamic => r.null,
             _ => self.physical_slot(index),
         };
         D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -3355,8 +3376,12 @@ impl HostHeap {
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.cpu_physical(self.physical_slot(index))
+    }
+
+    fn cpu_physical(&self, physical: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: self.cpu + self.physical_slot(index) as usize * self.step as usize,
+            ptr: self.cpu + physical as usize * self.step as usize,
         }
     }
 
@@ -5323,6 +5348,12 @@ mod tests {
         };
         assert_eq!(map[12].load(Acquire), null);
         assert_eq!(remap.existing(12), None);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| assert_eq!(remap.title_slot(12), 1));
+            }
+        });
+        assert_eq!(remap.next.load(Acquire), 1, "concurrent writers must share one physical descriptor");
         assert_eq!(remap.title_slot(12), 1);
         assert_eq!(remap.title_slot(4), 2);
         assert_eq!(remap.title_slot(12), 1);
@@ -5345,6 +5376,7 @@ mod tests {
         let host = HostHeap::new(false, 1_245_184).expect("I8.4 WARP physical descriptor heap");
         let map = host.i84_remap.as_ref().expect("I8.4 map and root SRV");
         assert_eq!(host.count(), 1_245_184);
+        assert_eq!(map.next.load(Acquire), 0, "null-filling physical heap must not allocate title slots");
         assert!(map.pool >= 700_000);
         let a = host.physical_slot(1_200_000);
         let b = host.physical_slot(1_244_000);

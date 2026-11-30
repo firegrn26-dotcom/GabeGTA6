@@ -3013,6 +3013,17 @@ mod atomic_tests {
     use super::*;
     use crate::native::{ComputeIo, RootParam, StageIo};
 
+    /// Run separately with --test-threads=1. The shader must validate after
+    /// inserting the slot-map raw load before its original UAV atomic.
+    #[test]
+    #[ignore = "changes the global shader-host mode; run alone with --test-threads=1"]
+    fn i84_remapped_resource_heap_atomic_shader_validates() {
+        let before = views_remapped();
+        set_views_remapped(true);
+        heap_texture_atomic_widths();
+        set_views_remapped(before);
+    }
+
     #[test]
     fn heap_texture_atomic_widths() {
         // A synthetic compute shader loads a 2D UAV from a root table,

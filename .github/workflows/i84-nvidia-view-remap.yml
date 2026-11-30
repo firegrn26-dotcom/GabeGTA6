@@ -19,6 +19,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Shader translation and cache-key tests
         run: cargo test --locked -p victory-shader --lib
+      - name: I8.4 DXIL validator for remapped descriptor-heap atomics
+        run: >-
+          cargo test --locked -p victory-shader --lib
+          i84_remapped_resource_heap_atomic_shader_validates
+          -- --ignored --nocapture --test-threads=1
       - name: GPU descriptor lifetimes and sparse mapping tests
         run: cargo test --locked -p victory-gpu --lib
       - name: I8.4 synthetic WARP remap on title slots above one million
