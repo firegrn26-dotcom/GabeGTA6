@@ -48,13 +48,13 @@ foreach ($run in $runs) {
         '-OfflineComputeFallback', '-MeshOutputMB', '512', '-MaxSeconds', '120',
         '-LogDir', $path
     )
-    $previous = [Environment]::GetEnvironmentVariable('VICTORY_I86_IDENTITY_LOW_SLOTS', 'Process')
+    $previous = [Environment]::GetEnvironmentVariable('GABEGTA6_I86_IDENTITY_LOW_SLOTS', 'Process')
     try {
         if ($run.Remap) {
             $launchArgs += '-I84ViewRemap'
-            $env:VICTORY_I86_IDENTITY_LOW_SLOTS = '1'
+            $env:GABEGTA6_I86_IDENTITY_LOW_SLOTS = '1'
         } else {
-            Remove-Item Env:\VICTORY_I86_IDENTITY_LOW_SLOTS -ErrorAction SilentlyContinue
+            Remove-Item Env:\GABEGTA6_I86_IDENTITY_LOW_SLOTS -ErrorAction SilentlyContinue
         }
         & powershell.exe @launchArgs
         if ($LASTEXITCODE -ne 0) {
@@ -62,9 +62,9 @@ foreach ($run in $runs) {
         }
     } finally {
         if ($null -eq $previous) {
-            Remove-Item Env:\VICTORY_I86_IDENTITY_LOW_SLOTS -ErrorAction SilentlyContinue
+            Remove-Item Env:\GABEGTA6_I86_IDENTITY_LOW_SLOTS -ErrorAction SilentlyContinue
         } else {
-            $env:VICTORY_I86_IDENTITY_LOW_SLOTS = $previous
+            $env:GABEGTA6_I86_IDENTITY_LOW_SLOTS = $previous
         }
     }
     $gameLogs = Join-Path $path 'game'
@@ -75,6 +75,9 @@ foreach ($run in $runs) {
     }
     if (Select-String -LiteralPath $stderrFiles[0].FullName -Pattern '0x887A0006|VIctory: host GPU failure' -Quiet) {
         throw "I8.6 $($run.Name): GPU device hung. Keep logs; do not retry automatically: $path"
+    }
+    if ($run.Remap -and -not (Select-String -LiteralPath $stderrFiles[0].FullName -Pattern 'I8.6 low physical slots preserved' -Quiet)) {
+        throw "I8.6 experimental remap was not activated; keep logs: $path"
     }
     $last = Get-Content -LiteralPath $memoryFiles[0].FullName | Select-Object -Last 1
     $elapsed = [double]::Parse($last.Split(',')[0], [cultureinfo]::InvariantCulture)

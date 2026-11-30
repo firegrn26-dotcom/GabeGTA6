@@ -42,7 +42,7 @@ jobs:
           VICTORY_D3D12_DEBUG: '1'
           VICTORY_I84_VIEW_REMAP: '1'
           VICTORY_I84_VIEW_REMAP_FORCE: '1'
-          VICTORY_I86_IDENTITY_LOW_SLOTS: '1'
+          GABEGTA6_I86_IDENTITY_LOW_SLOTS: '1'
         run: >-
           cargo test --locked -p victory-gpu --lib
           i84_warp_physical_heap_preserves_far_title_indices

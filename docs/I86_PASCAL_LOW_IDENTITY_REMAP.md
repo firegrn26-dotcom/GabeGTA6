@@ -36,7 +36,7 @@ in place. I8.5 restored per-draw table snapshots at that 500,000 boundary
 but still shuffled all lower in-place descriptors. Changing descriptors
 unnecessarily expands the differences from the known working host.
 
-The opt-in I8.6 `VICTORY_I86_IDENTITY_LOW_SLOTS=1` profile keeps console
+The opt-in I8.6 `GABEGTA6_I86_IDENTITY_LOW_SLOTS=1` profile keeps console
 indices 1..499,999 at matching physical slots and maps high console
 indices starting at physical 500,000. Slot zero is reserved for the GPU
 slot-map SRV, so console slot zero is mapped via the high pool. The last
@@ -46,6 +46,10 @@ Exhaustion returns null with an explicit warning; no slot is recycled
 while GPU work is in flight. I8.5's table snapshots remain enabled.
 
 The non-remapped renderer and all prior opt-in modes remain unchanged.
+The distinct `GABEGTA6_` prefix is intentional: the standard launcher
+discards inherited `VICTORY_*` variables, so using that prefix would
+silently disable the experiment. The A/B runner verifies I8.6's identity
+layout banner in the actual game stderr before reporting success.
 This changes *which physical slots* title descriptors use; it does not
 yet guarantee that overlapping descriptor updates are lifetime-safe, or
 that `DEVICE_HUNG` cannot recur.

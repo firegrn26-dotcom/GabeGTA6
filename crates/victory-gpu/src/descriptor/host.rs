@@ -1865,7 +1865,11 @@ impl HostHeap {
         let i84_remap = remapped.then(|| {
             const OWN: u32 = 3; // slot map, spill and null descriptors
             let dynamic_at = size - extra - OWN + 1;
-            let identity_low = std::env::var("VICTORY_I86_IDENTITY_LOW_SLOTS")
+            // The PowerShell launcher intentionally strips inherited VICTORY_*
+            // variables unless explicitly passed via -More. This independent
+            // project prefix survives to the game host without editing the
+            // stable launcher profile.
+            let identity_low = std::env::var("GABEGTA6_I86_IDENTITY_LOW_SLOTS")
                 .is_ok_and(|value| value.trim() == "1");
             // Physical slot zero holds the map. Source slot zero, if used,
             // is therefore allocated above the identity region too.
@@ -1898,8 +1902,13 @@ impl HostHeap {
             for d in 0..extra {
                 remap.store(count + d, dynamic_at + d);
             }
-            tracing::warn!(pool, static_at, identity_until, dynamic = extra, title = count,
-                "I8.6 opt-in low-slot identity layout (I8.4 sparse remap elsewhere)");
+            if identity_low {
+                tracing::warn!(pool, static_at, identity_until, dynamic = extra, title = count,
+                    "I8.6 low physical slots preserved; high title slots remapped sparsely");
+            } else {
+                tracing::warn!(pool, static_at, identity_until, dynamic = extra, title = count,
+                    "I8.4 physical descriptor layout (source indices retained)");
+            }
             remap
         });
         let h = HostHeap {
@@ -5465,7 +5474,7 @@ mod tests {
         assert_eq!(host.count(), 1_245_184);
         assert_eq!(host.fresh_from(), 500_000, "I8.5 restores I7.8 high descriptor-table snapshots");
         assert_eq!(map.next.load(Acquire), 0, "null-filling physical heap must not allocate title slots");
-        let identity_low = std::env::var("VICTORY_I86_IDENTITY_LOW_SLOTS").as_deref() == Ok("1");
+        let identity_low = std::env::var("GABEGTA6_I86_IDENTITY_LOW_SLOTS").as_deref() == Ok("1");
         if identity_low {
             assert_eq!(map.identity_until, 500_000);
             assert_eq!(map.static_at, 500_000);
