@@ -34,6 +34,23 @@ pub(crate) const BATCH_LIMIT: u32 = 64;
 pub(crate) const BATCH_COUNTS_AT: u64 = BATCH_STRIDE * BATCH_LIMIT as u64;
 pub(crate) const BATCH_COUNT_STRIDE: u64 = 4;
 
+/// I7.0: one indirect API call executes a wave of independent mesh-output
+/// partitions. This is not I6.0's one-count-per-slice gate.
+pub(crate) const WAVE_LIMIT: u32 = 8;
+pub(crate) const WAVE_STRIDE: u64 = 24;
+pub(crate) const WAVE_DISPATCH_AT: u64 = 0;
+pub(crate) const WAVE_DRAW_AT: u64 = WAVE_STRIDE * WAVE_LIMIT as u64;
+pub(crate) const WAVE_COUNT_AT: u64 = WAVE_DRAW_AT + WAVE_STRIDE * WAVE_LIMIT as u64;
+
+pub(crate) fn wave_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        batch_args_on()
+            && !batch_count_gate_on()
+            && std::env::var_os("VICTORY_MESH_WAVE").is_some_and(|v| v == "1")
+    })
+}
+
 pub(crate) fn count_gate_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_COUNT_GATE").is_some_and(|v| v == "1"))
@@ -59,7 +76,9 @@ pub(crate) fn batch_count_gate_on() -> bool {
 }
 
 pub(crate) const SOURCE: &str = r#"
-#if I58_BATCH_ARGS
+#if I70_WAVE
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0)"
+#elif I58_BATCH_ARGS
 #define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
 #else
 #define RS "RootConstants(num32BitConstants=3, b0), SRV(t0), UAV(u0)"
@@ -70,9 +89,14 @@ cbuffer Mesh : register(b0) {
     uint capacity;
     // First console mesh group to execute in this slice.
     uint base;
-#if I58_BATCH_ARGS
+#if I58_BATCH_ARGS || I70_WAVE
     // Number of consecutive slices whose arguments fit our 2-KiB buffer.
     uint slices;
+#endif
+#if I70_WAVE
+    uint output_lo;
+    uint output_hi;
+    uint slot_stride;
 #endif
 };
 ByteAddressBuffer record : register(t0);
@@ -81,7 +105,25 @@ RWByteAddressBuffer args : register(u0);
 [numthreads(1, 1, 1)]
 void main() {
     uint total = record.Load(0);
-#if I58_BATCH_ARGS
+#if I70_WAVE
+    uint active = total > base ? min(slices, (total - base + capacity - 1u) / capacity) : 0u;
+    args.Store(384u, active);
+    [loop] for (uint i = 0u; i < slices; ++i) {
+        uint group_base = base + i * capacity;
+        uint groups = total > group_base ? min(total - group_base, capacity) : 0u;
+        uint offset = i * slot_stride;
+        uint lo = output_lo + offset;
+        uint hi = output_hi + (lo < output_lo ? 1u : 0u);
+        uint dispatch_at = i * 24u;
+        // Root constant (group base) precedes root UAV in the signature.
+        args.Store(dispatch_at, group_base);
+        args.Store2(dispatch_at + 4u, uint2(lo, hi));
+        args.Store3(dispatch_at + 12u, uint3(groups, 1u, 1u));
+        uint draw_at = 192u + i * 24u;
+        args.Store2(draw_at, uint2(lo, hi));
+        args.Store4(draw_at + 8u, uint4(groups * max_primitives * 3u, 1u, 0u, 0u));
+    }
+#elif I58_BATCH_ARGS
     [loop] for (uint i = 0u; i < slices; ++i) {
         uint group_base = base + i * capacity;
         uint groups = total > group_base ? min(total - group_base, capacity) : 0u;
@@ -131,7 +173,9 @@ fn make() -> windows::core::Result<Made> {
     let host = host().ok_or_else(windows::core::Error::empty)?;
     let device = &host.device;
     // Keep the original 32-byte single-slice baseline when no opt-in is set.
-    let source = if batch_count_gate_on() {
+    let source = if wave_on() {
+        format!("#define I70_WAVE 1\n{SOURCE}")
+    } else if batch_count_gate_on() {
         format!("#define I58_BATCH_ARGS 1\n#define I60_BATCH_COUNT_GATE 1\n{SOURCE}")
     } else if batch_args_on() {
         format!("#define I58_BATCH_ARGS 1\n{SOURCE}")
@@ -170,7 +214,9 @@ fn make() -> windows::core::Result<Made> {
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
     let args = host
-        .uav_buffer(if batch_count_gate_on() {
+        .uav_buffer(if wave_on() {
+            WAVE_COUNT_AT + 4
+        } else if batch_count_gate_on() {
             BATCH_COUNTS_AT + BATCH_COUNT_STRIDE * u64::from(BATCH_LIMIT)
         } else if batch_args_on() {
             BATCH_COUNTS_AT
@@ -225,11 +271,57 @@ pub(crate) fn write_batch(
     base: u32,
     slices: u32,
 ) -> Option<&'static ID3D12Resource> {
-    debug_assert!(batch_args_on(), "batched write requires the I5.8 shader");
+    debug_assert!(batch_args_on() && !wave_on(), "batched write requires the I5.8 shader");
     if slices == 0 || slices > BATCH_LIMIT {
         return None;
     }
     write_inner(list, record, max_primitives, capacity, base, slices)
+}
+
+/// I7.0: GPU-generates one compact count and N compute/draw commands with
+/// distinct output addresses. The GPU count never travels to the CPU.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_wave(
+    list: &HostList,
+    record: u64,
+    max_primitives: u32,
+    capacity: u32,
+    base: u32,
+    slices: u32,
+    output_gpu: u64,
+    slot_stride: u32,
+) -> Option<&'static ID3D12Resource> {
+    if !wave_on() || slices == 0 || slices > WAVE_LIMIT || capacity == 0 {
+        return None;
+    }
+    let m = made()?;
+    let l = &list.list;
+    list.keep(&m.args);
+    // SAFETY: the argument resource is in COMMON after done(), and the
+    // command list holds it through the GPU fence.
+    unsafe {
+        l.SetComputeRootSignature(&m.root);
+        l.SetPipelineState(&m.pso);
+        let constants = [
+            max_primitives,
+            capacity,
+            base,
+            slices,
+            output_gpu as u32,
+            (output_gpu >> 32) as u32,
+            slot_stride,
+        ];
+        l.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, record);
+        l.SetComputeRootUnorderedAccessView(2, m.args.GetGPUVirtualAddress());
+        l.Dispatch(1, 1, 1);
+        l.ResourceBarrier(&[transition(
+            &m.args,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        )]);
+    }
+    Some(&m.args)
 }
 
 fn write_inner(
@@ -292,7 +384,42 @@ pub(crate) fn done(list: &HostList) {
 
 #[cfg(test)]
 mod tests {
-    use super::{BATCH_COUNT_STRIDE, BATCH_COUNTS_AT, BATCH_LIMIT, BATCH_STRIDE, COUNT_AT, DISPATCH_AT, DRAW_AT, SOURCE, batches};
+    use super::{
+        BATCH_COUNT_STRIDE, BATCH_COUNTS_AT, BATCH_LIMIT, BATCH_STRIDE, COUNT_AT,
+        DISPATCH_AT, DRAW_AT, SOURCE, WAVE_COUNT_AT, WAVE_DISPATCH_AT,
+        WAVE_DRAW_AT, WAVE_LIMIT, WAVE_STRIDE, batches,
+    };
+
+    #[test]
+    fn i70_wave_layout_and_gpu_counts_cover_all_clamped_groups() {
+        assert_eq!(WAVE_LIMIT, 8);
+        assert_eq!(WAVE_STRIDE, 24); // constant + root UAV + dispatch, or root SRV + draw
+        assert_eq!(WAVE_DISPATCH_AT, 0);
+        assert_eq!(WAVE_DRAW_AT, 192);
+        assert_eq!(WAVE_COUNT_AT, 384);
+        assert_eq!(WAVE_COUNT_AT % 4, 0);
+        assert!(SOURCE.contains("args.Store(384u, active)"));
+        // The command count can only omit a trailing suffix of zero-group
+        // commands; it must never remove any nonzero slice.
+        for capacity in [1u32, 3, 1024, 16_384, 65_535] {
+            let all: Vec<_> = batches(capacity, 65_535).collect();
+            for chunk in all.chunks(WAVE_LIMIT as usize) {
+                let base = chunk[0].0;
+                let n = chunk.len() as u32;
+                for total in [0, 1, 183, 1024, 65_534, 65_535] {
+                    let active = if total > base {
+                        ((total - base).div_ceil(capacity)).min(n)
+                    } else {
+                        0
+                    };
+                    for (index, &(group_base, _)) in chunk.iter().enumerate() {
+                        assert_eq!(group_base, base + (index as u32) * capacity);
+                        assert_eq!(total > group_base, (index as u32) < active);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn count_gate_offset_does_not_overlap_indirect_commands() {
@@ -315,11 +442,12 @@ mod tests {
 
     #[test]
     fn baseline_count_gate_and_batched_args_shaders_compile_with_d3dcompiler() {
-        for mode in ["reference", "count-gate", "batch-args", "batch-count-gate"] {
+        for mode in ["reference", "count-gate", "batch-args", "batch-count-gate", "wave"] {
             let code = match mode {
                 "count-gate" => format!("#define I56_COUNT_GATE 1\n{SOURCE}"),
                 "batch-args" => format!("#define I58_BATCH_ARGS 1\n{SOURCE}"),
                 "batch-count-gate" => format!("#define I58_BATCH_ARGS 1\n#define I60_BATCH_COUNT_GATE 1\n{SOURCE}"),
+                "wave" => format!("#define I70_WAVE 1\n{SOURCE}"),
                 _ => SOURCE.to_owned(),
             };
             let mut compiled: Option<super::ID3DBlob> = None;

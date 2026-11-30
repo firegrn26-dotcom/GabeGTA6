@@ -3760,6 +3760,26 @@ impl State {
         stride: u32,
         max: u32,
     ) -> bool {
+        if crate::mesh_args::wave_on() {
+            let can_wave = m
+                .compute
+                .stages
+                .first()
+                .and_then(|s| s.root_uavs.iter().find(|r| r.0 == victory_shader::emit::SLOT_MESH_OUT))
+                .map(|r| r.1)
+                .zip(compute_word(&m.compute, victory_shader::emit::USER_MESH_GROUP_BASE))
+                .is_some_and(|(out, (constant, _))| constant < out);
+            if can_wave {
+                let Some((_, size)) = mesh_out() else {
+                    return false;
+                };
+                let group_bytes = u64::from(m.group_dwords.max(1)) * 4;
+                if size / (group_bytes * u64::from(crate::mesh_args::WAVE_LIMIT)) > 0 {
+                    return self.mesh_as_compute_indirect_wave(list, p, m, bounded, at, stride, max);
+                }
+            }
+            once!("I7.0 wave mesh fallback: no root arguments or insufficient output partitions");
+        }
         let Some((buffer, size)) = mesh_out() else {
             return false;
         };
@@ -3921,6 +3941,123 @@ impl State {
                 crate::mesh_args::done(list);
                 #[cfg(feature = "diagnostics")]
                 command_census.arguments_done();
+            }
+        }
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        self.drew(list, Some(p));
+        self.drew(list, Some(&m.compute));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// I7.0 experimental path: split the existing output allocation into
+    /// disjoint lanes, then issue a counted *array* of compute dispatches,
+    /// one UAV->SRV transition, and a counted array of draws per wave.
+    /// The GPU decides the active command count; no CPU readback is needed.
+    /// The I5.8 path remains the default and the rollback.
+    #[allow(clippy::too_many_arguments)]
+    fn mesh_as_compute_indirect_wave(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        m: &crate::pipeline::host::MeshAsCompute,
+        bounded: &ID3D12Resource,
+        at: u64,
+        stride: u32,
+        max: u32,
+    ) -> bool {
+        let Some((buffer, size)) = mesh_out() else {
+            return false;
+        };
+        let group_bytes = u64::from(m.group_dwords.max(1)) * 4;
+        let capacity = (size / (group_bytes * u64::from(crate::mesh_args::WAVE_LIMIT))).min(65_535) as u32;
+        let Some(slot_stride) = group_bytes.checked_mul(u64::from(capacity)).and_then(|n| u32::try_from(n).ok()) else {
+            return false;
+        };
+        if capacity == 0 {
+            return false;
+        }
+        let out = m.compute.stages.first()
+            .and_then(|s| s.root_uavs.iter().find(|r| r.0 == victory_shader::emit::SLOT_MESH_OUT))
+            .map(|r| r.1);
+        let word = compute_word(&m.compute, victory_shader::emit::USER_MESH_GROUP_BASE);
+        let (Some(out), Some((constant, offset))) = (out, word) else {
+            return false;
+        };
+        let Some((dispatch, draw)) = wave_signatures(&m.compute.root, constant, offset, out, &p.root, m.records) else {
+            return false;
+        };
+        list.keep(buffer);
+        #[cfg(feature = "diagnostics")]
+        list.mesh_work_probe(bounded, at, stride, max, capacity, true);
+        let (gpu, records) = unsafe { (buffer.GetGPUVirtualAddress(), bounded.GetGPUVirtualAddress()) };
+        let slices = 65_535u32.div_ceil(capacity);
+        let l = &list.list;
+        let arguments = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        let read = D3D12_RESOURCE_STATES(arguments.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+        let shared_read = crate::indirect::combined_read_on();
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("I7.0 wave indirect mesh {max} as compute"), false));
+        for i in 0..max {
+            let record = records + at + u64::from(i) * u64::from(stride);
+            for first_slice in (0..slices).step_by(crate::mesh_args::WAVE_LIMIT as usize) {
+                let n = (slices - first_slice).min(crate::mesh_args::WAVE_LIMIT);
+                let group_base = first_slice * capacity;
+                if !shared_read {
+                    unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, arguments, read)]) };
+                }
+                let args = crate::mesh_args::write_wave(
+                    list, record, m.max_primitives, capacity, group_base, n, gpu, slot_stride,
+                );
+                if !shared_read {
+                    unsafe { l.ResourceBarrier(&[crate::host::transition(bounded, read, arguments)]) };
+                }
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                let Some(args) = args else {
+                    return i > 0;
+                };
+                std::mem::swap(&mut self.compute, &mut self.graphics);
+                let bound = self.bind(list, &m.compute, true);
+                std::mem::swap(&mut self.compute, &mut self.graphics);
+                if !bound {
+                    crate::mesh_args::done(list);
+                    return i > 0;
+                }
+                // SAFETY: each compute command sets both the group base and
+                // an aligned UAV address within its own nonoverlapping lane.
+                unsafe {
+                    l.ExecuteIndirect(&dispatch, n, args, crate::mesh_args::WAVE_DISPATCH_AT,
+                        Some(args), crate::mesh_args::WAVE_COUNT_AT);
+                    l.ResourceBarrier(&[crate::host::transition(
+                        buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                let drawn = self.prepare_for(list, false, true);
+                if drawn {
+                    self.mesh_scissor(list, true);
+                    // SAFETY: every draw supplies its own matching root SRV
+                    // address and remains in the original group order.
+                    unsafe {
+                        l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        l.ExecuteIndirect(&draw, n, args, crate::mesh_args::WAVE_DRAW_AT,
+                            Some(args), crate::mesh_args::WAVE_COUNT_AT);
+                    }
+                    self.mesh_scissor(list, false);
+                }
+                unsafe {
+                    l.ResourceBarrier(&[crate::host::transition(
+                        buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                }
+                crate::mesh_args::done(list);
+                if !drawn {
+                    return i > 0;
+                }
             }
         }
         if self.topology_set {
@@ -4899,6 +5036,104 @@ mod thread_tests {
         assert_eq!(dispatch_groups([32, 1, 1], [32, 1, 1]), [1, 1, 1]);
         assert_eq!(dispatch_groups([0, 12, 9], [64, 4, 4]), [0, 3, 3]);
     }
+}
+
+/// I7.0: command signatures carry the per-slice GPU base and root values.
+/// Retain both root signatures in the cache to avoid stale COM identities.
+fn wave_signatures(
+    compute_root: &ID3D12RootSignature,
+    constant: u32,
+    word: u32,
+    out: u32,
+    graphics_root: &ID3D12RootSignature,
+    records: u32,
+) -> Option<(ID3D12CommandSignature, ID3D12CommandSignature)> {
+    struct Made {
+        compute_root: ID3D12RootSignature,
+        graphics_root: ID3D12RootSignature,
+        constant: u32,
+        word: u32,
+        out: u32,
+        records: u32,
+        dispatch: ID3D12CommandSignature,
+        draw: ID3D12CommandSignature,
+    }
+    static MADE: std::sync::Mutex<Vec<Made>> = std::sync::Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = made.iter().find(|m| {
+        m.compute_root.as_raw() == compute_root.as_raw()
+            && m.graphics_root.as_raw() == graphics_root.as_raw()
+            && m.constant == constant && m.word == word && m.out == out && m.records == records
+    }) {
+        return Some((m.dispatch.clone(), m.draw.clone()));
+    }
+    // D3D12 requires indirect root argument entries in increasing root
+    // parameter order. The generated mesh compute root constants come first.
+    if constant >= out {
+        return None;
+    }
+    let dispatch_args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: constant,
+                    DestOffsetIn32BitValues: word,
+                    Num32BitValuesToSet: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                UnorderedAccessView: D3D12_INDIRECT_ARGUMENT_DESC_0_4 { RootParameterIndex: out },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        },
+    ];
+    let draw_args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: records },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+            ..Default::default()
+        },
+    ];
+    let device = &crate::host::host()?.device;
+    let create = |args: &[D3D12_INDIRECT_ARGUMENT_DESC], root: &ID3D12RootSignature| {
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: crate::mesh_args::WAVE_STRIDE as u32,
+            NumArgumentDescs: args.len() as u32,
+            pArgumentDescs: args.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut signature = None;
+        // SAFETY: the root, args, and desc are all alive through the call.
+        let result = unsafe { device.CreateCommandSignature(&desc, root, &mut signature) };
+        match result {
+            Ok(()) => signature,
+            Err(e) => {
+                once!(error = %e, "I7.0 mesh wave command signature refused");
+                None
+            }
+        }
+    };
+    let dispatch = create(&dispatch_args, compute_root)?;
+    let draw = create(&draw_args, graphics_root)?;
+    made.push(Made {
+        compute_root: compute_root.clone(),
+        graphics_root: graphics_root.clone(),
+        constant, word, out, records,
+        dispatch: dispatch.clone(), draw: draw.clone(),
+    });
+    Some((dispatch, draw))
 }
 
 /// The host command signature for one argument of `kind` with records

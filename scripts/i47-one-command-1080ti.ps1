@@ -23,6 +23,7 @@ param(
     [switch]$MeshCountGate,
     [switch]$MeshBatchArgs,
     [switch]$MeshBatchCountGate,
+    [switch]$MeshWave,
     [switch]$MeshWorkCensus,
     [switch]$MeshCommands,
     [ValidateRange(1, 1024)][int]$MeshOutputMB = 64,
@@ -36,7 +37,7 @@ $wprScript = Join-Path $PSScriptRoot 'i45-wpr-heap-1080ti.ps1'
 $hostExe = Join-Path $bundle 'target\diag\victory.exe'
 
 if ($SelfTest) {
-    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $PixCapture -or $PixDllPath -or $PixAutoAfterSeconds -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
+    if ($Wpr -or $GameExe -or $DredFaults -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $GpuSampleEvery -ne 16 -or $TargetComputeHash -or $D3D12BackgroundOff -or $GpuEmptyControls -or $GpuNullCompute -or $MeshArgsSharedRead -or $PixCapture -or $PixDllPath -or $PixAutoAfterSeconds -or $MeshCountGate -or $MeshBatchArgs -or $MeshBatchCountGate -or $MeshWave -or $MeshWorkCensus -or $MeshCommands -or $MeshOutputMB -ne 64) { throw 'I4.7 SelfTest must not request a game or active experiment.' }
     foreach ($script in @($PSCommandPath, $firstBoot, $wprScript)) {
         if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing script: $script" }
         $tokens = $null
@@ -87,6 +88,9 @@ if ($MeshArgsSharedRead -and (-not $MeshBatchArgs -or -not $DredFaults -or $Wpr 
 }
 if ($MeshBatchCountGate -and ($Wpr -or $Performance -or -not $DredFaults -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshWorkCensus)) {
     throw 'I6.0 -MeshBatchCountGate requires Safe + -DredFaults without other GPU profiling or WPR.'
+}
+if ($MeshWave -and (-not $MeshBatchArgs -or -not $DredFaults -or $MeshOutputMB -ne 512 -or $MaxSeconds -ne 120 -or $MeshCountGate -or $MeshBatchCountGate -or $MeshArgsSharedRead -or $PixCapture -or $Wpr -or $Performance -or $GpuSpans -or $GpuHotspots -or $GpuMeshPhases -or $MeshWorkCensus -or $MeshCommands)) {
+    throw 'I7.0 -MeshWave requires 120 s Safe, DRED faults-only, 512 MiB, batched arguments, with no GPU instrumentation, CountGate, PIX or WPR.'
 }
 
 if ($Wpr -and $Performance) {
@@ -168,6 +172,7 @@ try {
     Write-Host "I5.6 GPU zero-group count gate: $(if ($MeshCountGate) { 'ON (experimental performance A/B)' } else { 'off (reference)' })"
     Write-Host "I5.8 batched mesh arguments: $(if ($MeshBatchArgs) { 'ON (up to 64 slices per argument dispatch)' } else { 'off (I5.7 reference)' })"
     Write-Host "I6.0 batched zero-work command counts: $(if ($MeshBatchCountGate) { 'ON (experimental; both indirect commands read GPU count)' } else { 'off (I5.8 reference)' })"
+    Write-Host "I7.0 multi-indirect mesh wave: $(if ($MeshWave) { 'ON (8 output lanes, GPU count per wave; experimental)' } else { 'off (I5.8 reference)' })"
     Write-Host "I5.9 GPU work census + manual scene markers: $(if ($MeshWorkCensus) { 'ON (GPU readback sample; F9 cutscene, F10 gameplay; NOT an FPS benchmark)' } else { 'off' })"
     Write-Host "I6.1 CPU command census + automatic frame fingerprints: $(if ($MeshCommands) { 'ON (mesh fallback only; NO manual markers; not an FPS benchmark)' } else { 'off' })"
     Write-Host "I5.7 mesh output buffer: $MeshOutputMB MiB $(if ($MeshOutputMB -eq 64) { '(reference)' } else { '(opt-in capacity experiment)' })"
@@ -200,6 +205,7 @@ try {
     if ($MeshCountGate) { $launch.MeshCountGate = $true }
     if ($MeshBatchArgs) { $launch.MeshBatchArgs = $true }
     if ($MeshBatchCountGate) { $launch.MeshBatchCountGate = $true }
+    if ($MeshWave) { $launch.MeshWave = $true }
     if ($MeshWorkCensus) { $launch.MeshWorkCensus = $true }
     if ($MeshCommands) { $launch.MeshCommands = $true }
     if ($MeshOutputMB -ne 64) { $launch.MeshOutputMB = $MeshOutputMB }
