@@ -5117,7 +5117,7 @@ fn wave_signatures(
             pArgumentDescs: args.as_ptr(),
             NodeMask: 0,
         };
-        let mut signature = None;
+        let mut signature: Option<ID3D12CommandSignature> = None;
         // SAFETY: the root, args, and desc are all alive through the call.
         let result = unsafe { device.CreateCommandSignature(&desc, root, &mut signature) };
         match result {
