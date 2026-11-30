@@ -1820,6 +1820,22 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// semantics even when individual title views are remapped sparsely.
 const I85_REFERENCE_TABLE_FLOOR: u32 = PORTABLE_VIEWS / 2;
 
+/// I9.0: the I8.9 Pascal prologue filled all 237,854 sparse title-view
+/// positions even after 131,072 fence-retired descriptors were reused. Keep
+/// the established 2^18 per-draw dynamic slots and 500,000 snapshot boundary,
+/// but opt in to remapping title indices 262,144..500,000 too. The identity
+/// interval is a *physical layout* choice, not a change to when tables are
+/// snapped. This is intentionally isolated until the picture is verified.
+const I90_COMPACT_IDENTITY_FLOOR: u32 = DYNAMIC;
+
+fn i90_identity_floor(identity_low: bool, compact: bool) -> u32 {
+    match (identity_low, compact) {
+        (true, true) => I90_COMPACT_IDENTITY_FLOOR,
+        (true, false) => I85_REFERENCE_TABLE_FLOOR,
+        (false, _) => 0,
+    }
+}
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
@@ -1985,7 +2001,9 @@ impl HostHeap {
                 .is_ok_and(|value| value.trim() == "1");
             // Physical slot zero holds the map. Source slot zero, if used,
             // is therefore allocated above the identity region too.
-            let identity_until = if identity_low { I85_REFERENCE_TABLE_FLOOR } else { 0 };
+            let compact_identity = std::env::var("GABEGTA6_I90_COMPACT_IDENTITY_SLOTS")
+                .is_ok_and(|value| value.trim() == "1");
+            let identity_until = i90_identity_floor(identity_low, compact_identity);
             let static_at = if identity_low { identity_until } else { 1 };
             let pool = dynamic_at - static_at;
             let null = size - 1;
@@ -2034,6 +2052,10 @@ impl HostHeap {
             }
             if recycle_cleared {
                 tracing::warn!("I8.8 fence-lagged physical slot recycling ON; a rewrite cancels a queued release");
+            }
+            if identity_low && compact_identity {
+                tracing::warn!(identity_until, pool, dynamic = extra,
+                    "I9.0 expanded title-view pool; the 500k per-draw snapshot boundary remains unchanged");
             }
             remap
         });
@@ -5727,6 +5749,17 @@ mod tests {
     }
 
     #[test]
+    fn i90_compact_low_physical_layout_doubles_title_pool_without_sacrificing_dynamic_tables() {
+        assert_eq!(i90_identity_floor(false, false), 0);
+        assert_eq!(i90_identity_floor(false, true), 0);
+        assert_eq!(i90_identity_floor(true, false), I85_REFERENCE_TABLE_FLOOR);
+        assert_eq!(i90_identity_floor(true, true), DYNAMIC);
+        let dynamic_at = PORTABLE_VIEWS - DYNAMIC - 2;
+        assert_eq!(dynamic_at - i90_identity_floor(true, false), 237_854);
+        assert_eq!(dynamic_at - i90_identity_floor(true, true), 475_710);
+    }
+
+    #[test]
     #[ignore = "run alone on Windows WARP with VICTORY_I84_VIEW_REMAP=1 and VICTORY_I84_VIEW_REMAP_FORCE=1"]
     fn i84_warp_physical_heap_preserves_far_title_indices() {
         use std::sync::atomic::Ordering::Acquire;
@@ -5739,11 +5772,19 @@ mod tests {
         assert_eq!(host.fresh_from(), 500_000, "I8.5 restores I7.8 high descriptor-table snapshots");
         assert_eq!(map.next.load(Acquire), 0, "null-filling physical heap must not allocate title slots");
         let identity_low = std::env::var("GABEGTA6_I86_IDENTITY_LOW_SLOTS").as_deref() == Ok("1");
+        let compact = std::env::var("GABEGTA6_I90_COMPACT_IDENTITY_SLOTS").as_deref() == Ok("1");
         if identity_low {
-            assert_eq!(map.identity_until, 500_000);
-            assert_eq!(map.static_at, 500_000);
+            let floor = if compact { DYNAMIC } else { 500_000 };
+            assert_eq!(map.identity_until, floor);
+            assert_eq!(map.static_at, floor);
             assert_eq!(host.physical_slot(12), 12);
-            assert_eq!(host.physical_slot(499_999), 499_999);
+            if compact {
+                assert_eq!(host.physical_slot(DYNAMIC - 1), DYNAMIC - 1);
+                assert!((map.static_at..map.dynamic_at).contains(&host.physical_slot(499_999)));
+                assert_eq!(map.pool, 475_710);
+            } else {
+                assert_eq!(host.physical_slot(499_999), 499_999);
+            }
             assert!(map.pool >= 200_000);
         } else {
             assert_eq!(map.static_at, 1);
@@ -5761,7 +5802,7 @@ mod tests {
             assert_eq!((*entries.add(1_244_000)).load(Acquire), b);
             assert_eq!((*entries.add(1_100_000)).load(Acquire), map.null);
             if identity_low {
-                assert_eq!((*entries.add(499_999)).load(Acquire), 499_999);
+                assert_eq!((*entries.add(499_999)).load(Acquire), host.physical_slot(499_999));
             }
             assert_eq!((*entries.add(host.count() as usize)).load(Acquire), map.dynamic_at);
         }
