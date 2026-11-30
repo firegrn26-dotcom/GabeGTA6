@@ -1,0 +1,54 @@
+name: I80 Waterfall Shape
+
+on:
+  push:
+    branches: [diag-cp02i-i80-waterfall-shape]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i80:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Shader regression tests
+        run: cargo test --locked -p victory-shader --lib
+      - name: GPU safeguard regression tests
+        run: cargo test --locked -p victory-gpu --lib
+      - name: Shader Clippy
+        run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
+      - name: GPU Clippy
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: PowerShell self-tests
+        shell: pwsh
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+          $parseTokens = $null
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts\i80-ab-waterfall.ps1'), [ref]$parseTokens, [ref]$parseErrors) | Out-Null
+          if ($parseErrors) { throw ($parseErrors | Out-String) }
+      - name: Diagnostic Windows build
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Flat Windows package
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I80-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          if (Get-ChildItem -Path $out -Recurse -File -Include *.zip,*.rar) { throw 'Nested archive in I80 bundle' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I80-Windows
+          path: GabeGTA6-I80-windows/
