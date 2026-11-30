@@ -2328,6 +2328,25 @@ impl<'a> Lower<'a> {
 
     /// A global memory load (`global_load_*`): from the program's constant
     /// table, or from a root SRV at the address the title sets.
+    fn address_dynamic(&mut self, address: Address) -> Result<Option<V>, Why> {
+        if let Some(rel) = address.rel {
+            // The SGPR/VGPR low address already contains the first computed
+            // offset and any constants added to it. Subtract the root base
+            // once, then add the separate SMEM/global offset. Both original
+            // SSA values are read at the access, where they must dominate it.
+            let lo = self.i32_of(rel.value)?;
+            let root = self.i32_of(rel.base)?;
+            let c = self.cur;
+            let mut offset = self.s.m.bin(c, Bin::Sub, lo, root);
+            if let Some(extra) = rel.extra_dynamic {
+                let extra = self.i32_of(extra)?;
+                offset = self.s.m.bin(c, Bin::Add, offset, extra);
+            }
+            return Ok(Some(offset));
+        }
+        address.dynamic.map(|value| self.i32_of(value)).transpose()
+    }
+
     fn flat(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Flat { dst, .. } = &inst.fields else {
             unreachable!()
@@ -2361,8 +2380,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
-        if let Some(d) = a.dynamic {
-            let d = self.i32_of(d)?;
+        if let Some(d) = self.address_dynamic(a)? {
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
         let h = if a.param == CODE {
@@ -7585,14 +7603,20 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut addr = self.s.m.i32(a.offset);
-        if let Some(value) = a.dynamic {
-            let mut d = self.i32_of(value)?;
+        if let Some(mut d) = self.address_dynamic(a)? {
             // A term held per lane reached the address through
             // `v_readfirstlane_b32`: the first lane's.
-            let per_lane = self.def_block.get(&value).is_some_and(|&b| {
-                let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
-                self.x.p.blocks[b].insts.iter().any(writes)
-            });
+            let per_lane = a.rel.is_none()
+                && a.dynamic.is_some_and(|value| {
+                    self.def_block.get(&value).is_some_and(|&b| {
+                        let writes = |i: &Inst| {
+                            i.writes
+                                .iter()
+                                .any(|w| w.1 == value && matches!(w.0, Reg::V(_)))
+                        };
+                        self.x.p.blocks[b].insts.iter().any(writes)
+                    })
+                });
             if per_lane {
                 self.s.flags |= flags::WAVE_OPS;
                 let i32t = self.s.t.i32;
@@ -8024,10 +8048,7 @@ impl<'a> Lower<'a> {
     fn built_offset(&mut self, src: &Source) -> Result<(u32, Option<V>), Why> {
         match src {
             Source::Built { address, .. } => {
-                let mut x = match address.dynamic {
-                    Some(v) => Some(self.i32_of(v)?),
-                    None => None,
-                };
+                let mut x = self.address_dynamic(*address)?;
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),

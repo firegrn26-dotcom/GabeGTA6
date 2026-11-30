@@ -21,6 +21,17 @@ use crate::structure::{Bool, LaneExit, Meets, Structured};
 /// An instruction: block and index in [`crate::ir::Block::insts`].
 pub type Site = (usize, usize);
 
+/// A relative offset that the console calculates from a root pointer and
+/// multiple dynamic terms. `value - base` retains the addition already
+/// performed in the console code; `extra_dynamic` is an SMEM soffset or the
+/// per-lane offset of a global access, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelOffset {
+    pub value: Value,
+    pub base: Value,
+    pub extra_dynamic: Option<Value>,
+}
+
 /// A byte address: a root parameter's, plus a constant and at most one
 /// value the program computes (an index times a stride, say).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +42,7 @@ pub struct Address {
     /// descriptor's address).
     pub offset: u32,
     pub dynamic: Option<Value>,
+    pub rel: Option<RelOffset>,
 }
 
 /// [`Address::param`] of the program's own code: a constant table the
@@ -613,6 +625,11 @@ impl<'a> Tracer<'a> {
         };
         let i = scalar.binary_search_by_key(&load, |(site, _)| *site).ok()?;
         let address = scalar[i].1;
+        // A two-term offset cannot be represented by a single root-constant
+        // index; do not turn it into an incorrectly indexed host view.
+        if address.rel.is_some() {
+            return None;
+        }
         let base = self.layout.get(address.param)?;
         if base.root != RootType::Table {
             return None;
@@ -654,7 +671,14 @@ impl<'a> Tracer<'a> {
         };
         if let Some(reg) = self.inputs[v.0 as usize] {
             return match self.param_of(reg) {
-                Some((_, 0)) => Sum {
+                Some((param, 0))
+                    if matches!(
+                        self.layout[param].root,
+                        RootType::Table
+                            | RootType::Descriptor
+                            | RootType::ResourceHeap
+                            | RootType::SamplerHeap
+                    ) => Sum {
                     base: Some(v),
                     offset: 0,
                     dynamic: None,
@@ -881,6 +905,7 @@ impl<'a> Tracer<'a> {
                 param: MEMORY,
                 offset: 0,
                 dynamic: None,
+                rel: None,
             })
         } else {
             Err(why)
@@ -945,10 +970,26 @@ impl<'a> Tracer<'a> {
             _ => hi,
         };
         let s = self.sum(lo);
-        if s.dynamic.is_some() && extra.dynamic.is_some() {
-            return Err("an address with two computed terms");
-        }
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
+        let rel = if s.dynamic.is_some() && extra.dynamic.is_some() {
+            let Term::Value(value) = lo else {
+                return Err("an address with two computed terms");
+            };
+            Some(RelOffset {
+                value,
+                base,
+                extra_dynamic: extra.dynamic,
+            })
+        } else {
+            None
+        };
+        // The low word already includes its constant offset when represented
+        // as `value - base`; adding s.offset again would double-count it.
+        let offset = if rel.is_some() {
+            extra.offset
+        } else {
+            s.offset.wrapping_add(extra.offset)
+        };
         if let Some(pc) = self.getpc(base) {
             // A table in the code: the base is the next instruction's offset.
             let high = pc.writes.get(1).map(|w| w.1);
@@ -961,8 +1002,9 @@ impl<'a> Tracer<'a> {
             let first = if joined { 0 } else { pc.machine.offset as u32 + 4 };
             return Ok(Address {
                 param: CODE,
-                offset: first.wrapping_add(s.offset).wrapping_add(extra.offset),
+                offset: first.wrapping_add(offset),
                 dynamic: s.dynamic.or(extra.dynamic),
+                rel,
             });
         }
         let reg = self.inputs[base.0 as usize].ok_or("an address not from a root parameter")?;
@@ -988,8 +1030,9 @@ impl<'a> Tracer<'a> {
         }
         Ok(Address {
             param,
-            offset: s.offset.wrapping_add(extra.offset),
+            offset,
             dynamic: s.dynamic.or(extra.dynamic),
+            rel,
         })
     }
 
@@ -2440,6 +2483,25 @@ pub(crate) mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    const fn test_s_mov(dst: u8, src: u8) -> u32 {
+        0xBE80_0000 | (dst as u32) << 16 | 0x03 << 8 | src as u32
+    }
+
+    const fn test_sop2(op: u8, dst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000
+            | (op as u32 & 0x7F) << 23
+            | (dst as u32 & 0x7F) << 16
+            | (src1 as u32) << 8
+            | src0 as u32
+    }
+
+    const fn test_s_load_x4(dst: u8, base: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            (soffset as u32) << 25 | (offset & 0x1F_FFFF),
+        ]
+    }
+
     fn track_words(words: &[u32], layout: &[RootParam], stage: HwStage) -> Resources {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = crate::ir::build(&code, false, 256).unwrap();
@@ -2467,7 +2529,55 @@ pub(crate) mod tests {
             param,
             offset,
             dynamic: None,
+            rel: None,
         }
+    }
+
+    #[test]
+    fn two_computed_address_terms_keep_both_offsets() {
+        // s0 and s1 are two root constants (indices, not pointers), s4 is
+        // the table base. The scalar load accesses (s4 + 16 + s0) + s1 + 32.
+        let load = test_s_load_x4(16, 10, 1, 0x20);
+        let r = track_words(
+            &[
+                test_sop2(0, 10, 4, 0x90), // s_add_u32 s10, s4, 16
+                test_sop2(0, 10, 10, 0),   // s_add_u32 s10, s10, s0
+                test_s_mov(11, 0x80),      // high half of table = 0
+                load[0],
+                load[1],
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 2), param(Table, 4, 1)],
+            HwStage::Cs,
+        );
+        assert_eq!(r.scalar.len(), 1);
+        let addr = r.scalar[0].1;
+        assert_eq!(addr.param, 1);
+        assert_eq!(addr.offset, 0x20);
+        let rel = addr.rel.expect("two dynamic terms must keep the root base");
+        let base = r.params.iter().find(|p| p.1 == 1).unwrap().0;
+        let s1 = r.params.iter().find(|p| p.1 == 0 && p.2 == 1).unwrap().0;
+        assert_eq!(rel.base, base);
+        assert_eq!(rel.extra_dynamic, Some(s1));
+        assert!(addr.dynamic.is_some());
+    }
+
+    #[test]
+    fn root_constant_dword_zero_is_not_a_pointer_base() {
+        let load = test_s_load_x4(8, 0, 125, 0);
+        let r = track_words(
+            &[
+                test_s_mov(1, 0x80), // s1 = zero; the low half is constant s0
+                load[0],
+                load[1],
+                S_ENDPGM,
+            ],
+            &[param(Constants, 0, 1)],
+            HwStage::Cs,
+        );
+        // A compute shader can address title memory directly; it must not
+        // interpret a root-constant index as a host descriptor-table base.
+        assert_eq!(r.scalar[0].1.param, MEMORY);
     }
 
     #[test]
