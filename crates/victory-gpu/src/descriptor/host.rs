@@ -1925,7 +1925,7 @@ impl HostHeap {
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
-        if let (Some(remap), Some((buffer, _, _)), Some(host)) = (&h.i84_remap, &h.strides, host()) {
+        if let (Some(remap), Some((buffer, _, _))) = (&h.i84_remap, &h.strides) {
             // The raw SRV at slot zero exposes just the remapping dwords.
             let map_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
