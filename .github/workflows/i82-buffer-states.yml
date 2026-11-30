@@ -1,0 +1,52 @@
+name: I8.2 Host Buffer State Transitions
+
+on:
+  push:
+    branches: [diag-cp02i-i82-buffer-states]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i82:
+    name: Windows GPU state tests and I8.2 A/B bundle
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test GPU barrier state machine and D3D12 paths
+        run: cargo test --locked -p victory-gpu --lib
+      - name: Test shader translations
+        run: cargo test --locked -p victory-shader --lib
+      - name: Clippy GPU and shader paths
+        run: cargo clippy --locked -p victory-gpu -p victory-shader --all-targets --all-features -- -D warnings
+      - name: PowerShell launcher and I8.2 A/B parser self-tests
+        shell: pwsh
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+          $errors = $null
+          [void][System.Management.Automation.PSParser]::Tokenize((Get-Content -LiteralPath scripts\i82-ab-buffer-states.ps1 -Raw), [ref]$errors)
+          if ($errors.Count -ne 0) { throw "I8.2 A/B script has $($errors.Count) parse errors" }
+      - name: Build diagnostic host
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package host and scripts (no nested archives, no game assets)
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I82-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          (Get-FileHash -Algorithm SHA256 target\diag\victory.exe).Hash | Set-Content "$out\target\diag\victory.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I82-Windows
+          path: GabeGTA6-I82-windows/

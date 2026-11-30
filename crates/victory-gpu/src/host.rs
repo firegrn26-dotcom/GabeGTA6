@@ -1383,6 +1383,10 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// I8.2 opt-in: command-order states of host copies of title buffers.
+    /// Recorded lists can run after other lists, so each starts and ends
+    /// with these buffers in COMMON (their first states are in the prelude).
+    buffers: Mutex<BufferStates<ID3D12Resource>>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -1467,6 +1471,122 @@ type States = std::collections::HashMap<
     usize,
     (u32, u32, std::sync::Arc<crate::resource::HostTexture>),
 >;
+
+/// A shader-visible title-buffer copy read by a vertex/index/constant/SRV
+/// binding or by indirect argument generation/execution.
+pub(crate) const BUFFER_READ: u32 = D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32;
+/// A shader-visible title-buffer copy written as UAV.
+pub(crate) const BUFFER_WRITE: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
+
+/// I8.2 is separately selectable from I7.8's texture upload-state experiment.
+/// Enabling it introduces barriers; correctness and FPS on Pascal are not yet
+/// established. The default must keep the verified I7.8 command stream.
+fn i82_buffer_states_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("VICTORY_I82_BUFFER_STATES").is_some_and(|v| v == "1");
+        if enabled {
+            tracing::warn!("I8.2 experimental host-buffer state transitions enabled (UAV/read), not a proven FPS improvement");
+        }
+        enabled
+    })
+}
+
+/// Tracks first/current/last use of each D3D12 buffer in one recorded list.
+/// The write state wins within one draw/dispatch even when a read binding is
+/// encountered later, because a title heap often combines many sub-buffers.
+/// This follows the state discipline investigated in Marvisak/VIctory #334.
+struct BufferStates<R> {
+    by_copy: std::collections::HashMap<usize, (u32, u32, Option<u64>, R)>,
+    command: u64,
+}
+
+impl<R> Default for BufferStates<R> {
+    fn default() -> Self {
+        Self { by_copy: std::collections::HashMap::new(), command: 0 }
+    }
+}
+
+impl<R> BufferStates<R> {
+    fn next_command(&mut self) {
+        self.command = self.command.wrapping_add(1);
+    }
+
+    /// Previous state if the caller needs an in-list transition. The first
+    /// use is transitioned from COMMON in the submission-time prelude.
+    fn update(&mut self, copy: usize, resource: R, wanted: u32) -> Option<u32> {
+        let wrote = (wanted == BUFFER_WRITE).then_some(self.command);
+        match self.by_copy.entry(copy) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((wanted, wanted, wrote, resource));
+                None
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let state = entry.get_mut();
+                if wrote.is_some() {
+                    state.2 = wrote;
+                } else if state.2 == Some(self.command) {
+                    return None;
+                }
+                let previous = std::mem::replace(&mut state.1, wanted);
+                (previous != wanted).then_some(previous)
+            }
+        }
+    }
+
+    fn firsts(&self) -> impl Iterator<Item = (&R, u32)> {
+        self.by_copy.values().map(|(first, _, _, resource)| (resource, *first))
+    }
+
+    fn lasts(&self) -> impl Iterator<Item = (&R, u32)> {
+        self.by_copy.values().map(|(_, last, _, resource)| (resource, *last))
+    }
+
+    fn clear(&mut self) {
+        self.by_copy.clear();
+        self.command = 0;
+    }
+}
+
+#[cfg(test)]
+mod i82_buffer_state_tests {
+    use super::{BUFFER_READ, BUFFER_WRITE, BufferStates};
+
+    #[test]
+    fn transitions_on_separate_commands_and_preserves_first_last() {
+        let mut states = BufferStates::default();
+        states.next_command();
+        assert_eq!(states.update(1, 'a', BUFFER_WRITE), None);
+        assert_eq!(states.update(2, 'b', BUFFER_READ), None);
+        states.next_command();
+        assert_eq!(states.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
+        assert_eq!(states.update(1, 'a', BUFFER_READ), None);
+        states.next_command();
+        assert_eq!(states.update(1, 'a', BUFFER_WRITE), Some(BUFFER_READ));
+        let mut first: Vec<_> = states.firsts().map(|(r, state)| (*r, state)).collect();
+        first.sort_unstable();
+        assert_eq!(first, [('a', BUFFER_WRITE), ('b', BUFFER_READ)]);
+        let mut last: Vec<_> = states.lasts().map(|(r, state)| (*r, state)).collect();
+        last.sort_unstable();
+        assert_eq!(last, [('a', BUFFER_WRITE), ('b', BUFFER_READ)]);
+        states.clear();
+        assert_eq!(states.firsts().count(), 0);
+    }
+
+    #[test]
+    fn writes_win_over_reads_within_one_dispatch() {
+        let mut states = BufferStates::default();
+        states.next_command();
+        assert_eq!(states.update(1, 'a', BUFFER_WRITE), None);
+        assert_eq!(states.update(1, 'a', BUFFER_READ), None);
+        states.next_command();
+        assert_eq!(states.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
+        assert_eq!(states.update(1, 'a', BUFFER_WRITE), Some(BUFFER_READ));
+        assert_eq!(states.update(1, 'a', BUFFER_READ), None);
+        states.next_command();
+        assert_eq!(states.update(1, 'a', BUFFER_READ), Some(BUFFER_WRITE));
+    }
+}
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -4353,6 +4473,7 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                buffers: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
                 pipelines,
@@ -6682,6 +6803,25 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        // All host copies of title buffers must be in COMMON when the next
+        // concurrently recorded list's submission-time prelude sees them.
+        let back: Vec<_> = self
+            .buffers
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .lasts()
+            .filter(|(_, last)| *last != D3D12_RESOURCE_STATE_COMMON.0 as u32)
+            .map(|(buffer, last)| {
+                transition(
+                    buffer,
+                    D3D12_RESOURCE_STATES(last as i32),
+                    D3D12_RESOURCE_STATE_COMMON,
+                )
+            })
+            .collect();
+        if !back.is_empty() {
+            // SAFETY: this list is open, and the tracker holds all buffers.
+            unsafe { self.list.ResourceBarrier(&back) };
+        }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -6739,6 +6879,7 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.buffers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -6790,6 +6931,33 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Begin the next draw, dispatch, or argument-generator command. A UAV
+    /// write and an SRV read in that same command share the UAV state.
+    pub(crate) fn begin_buffer_command(&self) {
+        if i82_buffer_states_on() {
+            self.buffers.lock().unwrap_or_else(|e| e.into_inner()).next_command();
+        }
+    }
+
+    /// Record the host copy of a title buffer's next GPU use. This only
+    /// touches explicitly resolved root/table/vertex/indirect views, not
+    /// currently uninspected descriptor indices chosen by shaders.
+    pub(crate) fn buffer_state(&self, buffer: &ID3D12Resource, wanted: u32) {
+        if !i82_buffer_states_on() {
+            return;
+        }
+        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(before) = buffers.update(buffer.as_raw() as usize, buffer.clone(), wanted) {
+            let barrier = transition(
+                buffer,
+                D3D12_RESOURCE_STATES(before as i32),
+                D3D12_RESOURCE_STATES(wanted as i32),
+            );
+            // SAFETY: a live buffer and an open GPU list.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -7062,6 +7230,7 @@ impl HostList {
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
@@ -7155,6 +7324,11 @@ impl HostList {
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+        }));
+        barriers.extend(buffers.firsts().filter_map(|(buffer, first)| {
+            (*first != D3D12_RESOURCE_STATE_COMMON.0 as u32).then(|| {
+                transition(buffer, D3D12_RESOURCE_STATE_COMMON, host_state(*first))
+            })
         }));
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;

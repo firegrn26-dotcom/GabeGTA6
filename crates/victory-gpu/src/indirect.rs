@@ -440,6 +440,13 @@ pub(crate) fn bound(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    // The clamp is a separate compute command. Its source arguments and
+    // count are root SRVs and may have been UAVs in the preceding dispatch.
+    list.begin_buffer_command();
+    list.buffer_state(src.0, crate::host::BUFFER_READ);
+    if let Some((counter, _)) = count {
+        list.buffer_state(counter, crate::host::BUFFER_READ);
+    }
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
@@ -460,6 +467,8 @@ pub(crate) fn bound_ahead(
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
     let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    list.begin_buffer_command();
+    list.buffer_state(src.0, crate::host::BUFFER_READ);
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
