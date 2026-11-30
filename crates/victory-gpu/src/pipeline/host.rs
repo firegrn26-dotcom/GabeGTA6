@@ -1048,7 +1048,13 @@ fn mesh_draw(shaders: &[Arc<Shader>], g: &GraphicsState, parts: MeshDrawParts) -
     let ms = compute.stages.first()?.translated().host.mesh_compute.as_ref()?;
     let (max_primitives, group_dwords) = (ms.max_primitives, ms.group_dwords());
     let ps = code_bytes(&parts.ps);
-    let vs = match victory_shader::emit::mesh_vs(ms, (!ps.is_empty()).then_some(&ps[..])) {
+    // I7.2 is opt-in. Pipeline-library keys include the VS bytecode, so
+    // switching the mode never loads an incompatible cached graphics PSO.
+    static PACKED_MESH_READS: OnceLock<bool> = OnceLock::new();
+    let packed = *PACKED_MESH_READS.get_or_init(|| {
+        std::env::var_os("VICTORY_MESH_PACKED_READS").is_some_and(|value| value == "1")
+    });
+    let vs = match victory_shader::emit::mesh_vs_packed(ms, (!ps.is_empty()).then_some(&ps[..]), packed) {
         Ok(vs) => vs,
         Err(e) => {
             tracing::warn!(error = %e, ?shaders, "no vertex shader for a mesh shader drawn as a compute program");

@@ -44,6 +44,14 @@ enum Source {
 /// with the translated pixel shader `ps` (its [`super::HostShader::dxil`]),
 /// if the pipeline has one.
 pub fn mesh_vs(ms: &MeshCompute, ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    mesh_vs_packed(ms, ps, false)
+}
+
+/// I7.2: when `packed_reads` is true, adjacent components of a mesh vertex
+/// or primitive output are fetched with one masked `rawBufferLoad` rather
+/// than one 32-bit load per component. The record addresses, output values,
+/// draw arguments and the original non-packed generator remain unchanged.
+pub fn mesh_vs_packed(ms: &MeshCompute, ps: Option<&[u8]>, packed_reads: bool) -> Result<Vec<u8>, ShaderError> {
     let vertex = super::signature(&ms.outputs)?;
     let prims = super::signature(&ms.prims)?;
     let wanted = match ps {
@@ -56,7 +64,7 @@ pub fn mesh_vs(ms: &MeshCompute, ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderErr
         }
         None => Vec::new(),
     };
-    build(ms, &vertex, &prims, &wanted)
+    build_mode(ms, &vertex, &prims, &wanted, packed_reads)
 }
 
 /// Whether two signature elements stand for the same value.
@@ -72,6 +80,16 @@ fn build(
     vertex: &[SigElement],
     prims: &[SigElement],
     ps_inputs: &[SigElement],
+) -> Result<Vec<u8>, ShaderError> {
+    build_mode(ms, vertex, prims, ps_inputs, false)
+}
+
+fn build_mode(
+    ms: &MeshCompute,
+    vertex: &[SigElement],
+    prims: &[SigElement],
+    ps_inputs: &[SigElement],
+    packed_reads: bool,
 ) -> Result<Vec<u8>, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if ms.max_primitives == 0 || ms.vertex_dwords == 0 {
@@ -193,8 +211,29 @@ fn build(
 
     for (id, source) in sources.iter().enumerate() {
         let float = s.outputs[id].comp == 9;
+        let cols = s.outputs[id].cols;
+        let packed = if packed_reads && (2..=4).contains(&cols) {
+            let address = match *source {
+                Source::Vertex(d) | Source::Primitive(d) => {
+                    let record = if matches!(source, Source::Vertex(_)) { vertex_at } else { primitive_at };
+                    let d = k(&mut s, d);
+                    Some(s.m.bin(b, Bin::Add, record, d))
+                }
+                Source::Corner(c, d) => {
+                    let record = corners[c as usize - 1].unwrap_or(vertex_at);
+                    let d = k(&mut s, d);
+                    Some(s.m.bin(b, Bin::Add, record, d))
+                }
+                Source::Zero | Source::Weights => None,
+            };
+            address.map(|at| load_masked(&mut s, h, at, (1u8 << cols) - 1))
+        } else {
+            None
+        };
         for col in 0..s.outputs[id].cols {
-            let value = match *source {
+            let value = if let Some(ret) = packed {
+                Some(s.m.extract(b, ret, col as usize))
+            } else { match *source {
                 Source::Zero => None,
                 Source::Weights => {
                     // 1 >> (corner ^ col): 1 at corner col, 0 at the others.
@@ -220,7 +259,7 @@ fn build(
                     let at = s.m.bin(b, Bin::Add, record, d);
                     Some(load(&mut s, h, at))
                 }
-            };
+            }};
             let (name, value) = match (float, value) {
                 (true, Some(v)) => ("storeOutput.f32", v),
                 (true, None) => ("storeOutput.f32", s.m.f32(0)),
@@ -237,19 +276,25 @@ fn build(
 
 /// The dword at dword `at` of the buffer `h`, as a float.
 fn load(s: &mut Shader, h: V, at: V) -> V {
+    let ret = load_masked(s, h, at, 1);
+    s.m.extract(s.entry, ret, 0)
+}
+
+/// A 1- to 4-component masked load. `at` is a dword offset; each source
+/// component was already addressed in dwords by the scalar I7.1 shader.
+fn load_masked(s: &mut Shader, h: V, at: V, mask: u8) -> V {
     let b = s.entry;
     let two = s.m.i32(2);
     let bytes = s.m.bin(b, Bin::Shl, at, two);
-    let (iu, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
-    let ret = s.op(
+    let (iu, mask, align) = (s.m.undef(s.t.i32), s.m.i8(mask), s.m.i32(4));
+    s.op(
         b,
         "rawBufferLoad.f32",
         Attr::ReadOnly,
         s.t.res_ret,
         139,
         &[h, bytes, iu, mask, align],
-    );
-    s.m.extract(b, ret, 0)
+    )
 }
 
 #[cfg(test)]
@@ -370,5 +415,30 @@ mod tests {
         assert!(build(&ms, &vertex[1..], &prims, &missing).is_err());
         let none = MeshCompute { max_primitives: 0, ..ms.clone() };
         assert!(build(&none, &vertex, &prims, &[]).is_err());
+    }
+
+    /// I7.2 must keep the original shader available and preserve the
+    /// signatures linking the generated VS to the title's pixel shader.
+    #[test]
+    fn packed_mesh_output_reads_keep_shader_signatures() {
+        let (ms, vertex, prims) = mesh();
+        let ps = [
+            element("TEXCOORD", 0, 0, 9, 0, 4),
+            element("TEXCOORD", 1, 0, 5, 1, 1),
+        ];
+        let baseline = build(&ms, &vertex, &prims, &ps).unwrap();
+        let packed = build_mode(&ms, &vertex, &prims, &ps, true).unwrap();
+        assert_ne!(baseline, packed, "vector reads must change VS bytecode");
+        let a = Container::parse(&baseline).unwrap();
+        let b = Container::parse(&packed).unwrap();
+        for tag in [FourCC::ISG1, FourCC::OSG1] {
+            assert_eq!(a.part(tag).unwrap().data, b.part(tag).unwrap().data);
+        }
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut packed.clone()).unwrap();
+        }
     }
 }

@@ -124,7 +124,7 @@ pub use lower::{
     host_settings, set_emulate_barycentrics, set_host_max_wave, set_host_rdna, set_mesh_as_compute,
     set_thread_max_wave,
 };
-pub use mesh_vs::mesh_vs;
+pub use mesh_vs::{mesh_vs, mesh_vs_packed};
 pub use bary_gs::barycentric_triangle_gs;
 pub use rect::rect_list_gs;
 pub use shader::{
