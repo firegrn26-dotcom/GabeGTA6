@@ -1156,10 +1156,32 @@ fn i83_lds_lane_private(p: &crate::ir::Program) -> bool {
         {
             return 4;
         }
+        // SSA includes an *implicit* read of every VGPR destination so that
+        // lanes masked off by EXEC retain their previous value. It is not a
+        // shader source operand. Following it would classify even
+        // `v_mov_b32 v0, 0` as lane-dependent and incorrectly waive LDS
+        // meeting requirements. Only trace genuine source operands here.
+        // An SDWA write can preserve parts of its old destination; refuse it
+        // until that operation is modeled separately.
+        let sources = match &inst.fields {
+            Fields::Valu(v) if v.sdwa.is_none() => &v.src,
+            Fields::Sop { src, .. } => src,
+            _ => return 4,
+        };
         let mut result = 2;
         for &(reg, source) in &inst.reads {
             if matches!(reg, Reg::Scc | Reg::S(106..=107) | Reg::S(126..=127)) {
                 continue;
+            }
+            if matches!(reg, Reg::V(_)) && inst.writes.iter().any(|&(written, _)| written == reg) {
+                let explicit_source = sources.iter().any(|operand| match (operand, reg) {
+                    (Operand::Vector { reg: first, dwords }, Reg::V(r)) =>
+                        (r as u16) >= *first as u16 && (r as u16) < *first as u16 + *dwords as u16,
+                    _ => false,
+                });
+                if !explicit_source {
+                    continue;
+                }
             }
             result |= origins(source, defs, inputs, seen);
         }
