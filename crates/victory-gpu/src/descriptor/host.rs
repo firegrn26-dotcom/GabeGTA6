@@ -3600,6 +3600,7 @@ impl HostHeap {
             let host = crate::shadow::find(address, len.max(1)).map(|s| s.gpu(address));
             text.push_str(&format!(" title {address:#x}+{len:#x} host {host:#x?}"));
         }
+        Some(text)
     }
 }
 
