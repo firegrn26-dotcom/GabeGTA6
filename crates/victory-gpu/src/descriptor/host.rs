@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+mod i10g;
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -102,6 +104,8 @@ struct Made {
 /// cleared by the title, cancelling retirement on a subsequent rewrite.
 /// Running out maps further views to null, never to an already-live descriptor.
 struct I84Remap {
+    v2: Option<i10g::Remap>,
+    identity_only: bool,
     assigned: Vec<std::sync::atomic::AtomicU32>,
     next: std::sync::atomic::AtomicU32,
     /// Physical slots which were null for the full GPU retirement window.
@@ -144,9 +148,11 @@ impl I84Remap {
     fn title_slot(&self, index: u32) -> u32 {
         let _i97_gate = crate::host::i97_descriptor_gate();
         use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+        if let Some(v2) = &self.v2 { return v2.existing(index).unwrap_or(self.spill); }
         if index > 0 && index < self.identity_until {
             return index;
         }
+        if self.identity_only { return self.spill; }
         let Some(assigned) = self.assigned.get(index as usize) else { return self.spill };
         const BUSY: u32 = u32::MAX;
         loop {
@@ -206,7 +212,7 @@ impl I84Remap {
     /// The caller holds the title-slot mirror lock for descriptor writes.
     fn descriptor_written(&self, index: u32) {
         let _i97_gate = crate::host::i97_descriptor_gate();
-        if !self.publish_after_write { return; }
+        if self.v2.is_some() || !self.publish_after_write { return; }
         if let Some(physical) = self.existing(index) {
             self.store(index, physical);
         }
@@ -217,6 +223,7 @@ impl I84Remap {
     /// changing the timing of the normal render path.
     #[cfg(feature = "diagnostics")]
     fn debug_slot(&self, index: u32) -> Option<String> {
+        if let Some(v2) = &self.v2 { return Some(v2.debug_slot(index)); }
         use std::sync::atomic::Ordering::Acquire;
         if index >= victory_shader::emit::SLOT_STRIDES_COUNT {
             return None;
@@ -249,9 +256,11 @@ impl I84Remap {
     }
 
     fn existing(&self, index: u32) -> Option<u32> {
+        if let Some(v2) = &self.v2 { return v2.existing(index); }
         if index > 0 && index < self.identity_until {
             return Some(index);
         }
+        if self.identity_only { return None; }
         const BUSY: u32 = u32::MAX;
         let assigned = self.assigned.get(index as usize)?;
         loop {
@@ -1852,6 +1861,7 @@ pub(crate) fn probe_view_limit() {
             || std::env::var("VICTORY_I84_VIEW_REMAP_FORCE").is_ok_and(|v| v.trim() == "1"));
         if remap {
             victory_shader::emit::set_views_remapped(true);
+            victory_shader::emit::set_views_versioned(i10g::config().mode == i10g::Mode::Versioned);
             tracing::warn!(views, "I8.4 opt-in NVIDIA title-view remapping enabled; title slots assigned on demand, no slot recycling");
         } else if remap_requested {
             tracing::warn!(views, "I8.4 remapping requested but host heap is not capped; using normal direct descriptor indexing");
@@ -1974,7 +1984,11 @@ impl HostHeap {
         // A 1M-slot physical heap must hold both live title views and the
         // per-draw dynamic tables. Reserve 2^18 dynamic slots initially;
         // this bounded experiment makes slot-pressure visible in its logs.
-        let extra = if sampler { 0 } else if remapped { DYNAMIC } else { dynamic_slots(count, null) };
+        let config = i10g::config();
+        let versioned = remapped && victory_shader::emit::views_versioned();
+        let extra = if sampler { 0 } else if remapped {
+            if config.mode == i10g::Mode::Legacy { DYNAMIC } else { config.dynamic }
+        } else { dynamic_slots(count, null) };
         if remapped && count.checked_add(extra).is_none_or(|end| end > victory_shader::emit::SLOT_STRIDES_COUNT) {
             tracing::warn!(count, extra, "I8.4 source heap exceeds slot-map bounds; refusing remapped host heap");
             return None;
@@ -2055,9 +2069,12 @@ impl HostHeap {
             })
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
+        let reserved = if versioned { victory_shader::emit::remap_v2::RESERVED } else { victory_shader::emit::VIEW_REMAP_RESERVED };
+        let v2 = if versioned {
+            Some(i10g::Remap::new(host, count, size - extra - reserved + 1, extra)?)
+        } else { None };
         let i84_remap = remapped.then(|| {
-            const OWN: u32 = victory_shader::emit::VIEW_REMAP_RESERVED;
-            let dynamic_at = size - extra - OWN + 1;
+            let dynamic_at = size - extra - reserved + 1;
             // The PowerShell launcher intentionally strips inherited VICTORY_*
             // variables unless explicitly passed via -More. This independent
             // project prefix survives to the game host without editing the
@@ -2068,18 +2085,26 @@ impl HostHeap {
             // is therefore allocated above the identity region too.
             let compact_identity = std::env::var("GABEGTA6_I90_COMPACT_IDENTITY_SLOTS")
                 .is_ok_and(|value| value.trim() == "1");
-            let identity_until = i90_identity_floor(identity_low, compact_identity);
-            let static_at = if identity_low { identity_until } else { 1 };
-            let pool = dynamic_at - static_at;
+            let identity_only = config.mode == i10g::Mode::Identity;
+            let identity_until = if versioned { 0 } else if identity_only {
+                config.limit.min(dynamic_at).min(count)
+            } else { i90_identity_floor(identity_low, compact_identity).min(dynamic_at) };
+            let static_at = identity_until.max(1);
+            let pool = if identity_only { 0 } else { dynamic_at - static_at };
+            if identity_only {
+                tracing::info!(identity_until, dynamic = extra, "I10G identity-only control active");
+            }
             let null = size - 1;
             let map = strides.as_ref().map(|(_, _, data)| {
                 data + victory_shader::emit::VIEW_REMAP_BYTES as usize
             }).expect("I8.4 remapping requires a live upload-buffer slot map");
-            let recycle_cleared = std::env::var("GABEGTA6_I88_RECYCLE_CLEARED_SLOTS")
+            let recycle_cleared = !versioned && !identity_only && std::env::var("GABEGTA6_I88_RECYCLE_CLEARED_SLOTS")
                 .is_ok_and(|value| value.trim() == "1");
             let publish_after_write = std::env::var("GABEGTA6_I93_DEFER_VIEW_MAP_PUBLISH")
                 .is_ok_and(|value| value.trim() == "1");
             let remap = std::sync::Arc::new(I84Remap {
+                v2,
+                identity_only,
                 assigned: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
                 next: std::sync::atomic::AtomicU32::new(0),
                 recycled: Mutex::new(Vec::new()),
@@ -2193,14 +2218,18 @@ impl HostHeap {
         }
         if let (Some(remap), Some((buffer, _, _))) = (&h.i84_remap, &h.strides) {
             // The raw SRV at slot zero exposes just the remapping dwords.
+            let (buffer, first, elements) = if let Some(v2) = &remap.v2 {
+                let (buffer, elements) = v2.buffer();
+                (buffer, 0, elements)
+            } else { (buffer, u64::from(victory_shader::emit::VIEW_REMAP_BYTES) / 4, victory_shader::emit::SLOT_STRIDES_COUNT) };
             let map_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: u64::from(victory_shader::emit::VIEW_REMAP_BYTES) / 4,
-                        NumElements: victory_shader::emit::SLOT_STRIDES_COUNT,
+                        FirstElement: first,
+                        NumElements: elements,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -2213,6 +2242,7 @@ impl HostHeap {
             }
             null_buffer_view(h.cpu_physical(victory_shader::emit::VIEW_REMAP_RAW_SRV_NULL));
             null_raw_uav(h.cpu_physical(victory_shader::emit::VIEW_REMAP_RAW_UAV_NULL));
+            if versioned { h.i10g_null_catalog(); }
             tracing::info!(
                 raw_srv = victory_shader::emit::VIEW_REMAP_RAW_SRV_NULL,
                 raw_uav = victory_shader::emit::VIEW_REMAP_RAW_UAV_NULL,
@@ -2371,7 +2401,7 @@ impl HostHeap {
     /// reference behavior; it does not yet prove the GPU hang is fixed.
     pub(crate) fn fresh_from(&self) -> u32 {
         if self.i84_remap.is_some() {
-            self.count.min(I85_REFERENCE_TABLE_FLOOR)
+            self.count.min(if i10g::config().mode == i10g::Mode::Legacy { I85_REFERENCE_TABLE_FLOOR } else { i10g::config().fresh })
         } else {
             self.count
         }
@@ -2381,6 +2411,12 @@ impl HostHeap {
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
         self.strides.as_ref().map(|s| s.1)
+    }
+
+    pub(crate) fn binding_strides_gpu(&self, list: &crate::host::HostList) -> Option<u64> {
+        if let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
+            Some(v2.snapshot(list))
+        } else { self.strides_gpu() }
     }
 
     /// The table's buffer, for a list to hold.
@@ -3241,6 +3277,9 @@ impl HostHeap {
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
+        if let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
+            v2.clear_dynamic(first, n);
+        }
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
@@ -3321,12 +3360,23 @@ impl HostHeap {
         }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
+        if to < self.count && let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
+            if let Some(physical) = v2.stage(to) {
+                unsafe { host.device.CopyDescriptorsSimple(1, self.cpu_physical(physical), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            }
+            return;
+        }
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         self.publish_title_slot(to);
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        if index < self.count && self.i84_remap.as_ref().is_some_and(|r| r.v2.is_some()) {
+            self.clear_twin(index);
+            self.keep(index, None);
+            return;
+        }
         // A title slot never assigned a physical descriptor already reads
         // the null descriptor through the map. Do not spend one of the
         // scarce NVIDIA physical slots just to initialize another null.
@@ -3401,6 +3451,19 @@ impl HostHeap {
     /// Keep the old copy through the existing submission retirement path;
     /// never rewrite a shader-visible descriptor merely to refresh its data.
     fn keep_bound(&self, index: u32, resource: Kept, bound: Option<BoundBuffer>) {
+        if let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
+            let mut metadata = [0; 3];
+            if index < self.count && let Some((_, _, data)) = &self.strides {
+                use victory_shader::emit::VIEW_ADDRESSES;
+                unsafe {
+                    metadata[0] = (*data as *const u32).add(index as usize).read_volatile();
+                    let address = (*data as *const u8).add(VIEW_ADDRESSES as usize + index as usize * 8).cast::<u32>();
+                    metadata[1] = address.read_volatile();
+                    metadata[2] = address.add(1).read_volatile();
+                }
+            }
+            v2.publish(index, &resource, &bound, metadata);
+        }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
@@ -3673,6 +3736,9 @@ impl HostHeap {
     /// ([`staged`]), or the slot itself.
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         staged(self.sampler, 0).unwrap_or_else(|| {
+            if self.i84_remap.as_ref().is_some_and(|r| r.v2.is_some()) {
+                crate::host::fail(format_args!("I10G requires CPU descriptor staging"));
+            }
             if crate::host::i97_descriptor_gate_on() {
                 crate::host::fail(format_args!("I9.7 requires CPU staging; refusing an unprotected in-place view write"));
             }
@@ -3720,6 +3786,12 @@ impl HostHeap {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
         // SAFETY: a slot of our heap, and one of this thread's heap slots.
+        if to < self.count && let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
+            if let Some(physical) = v2.stage(to) {
+                unsafe { host.device.CopyDescriptorsSimple(1, self.cpu_physical(physical), from, kind) };
+            }
+            return;
+        }
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, kind) };
     }
 
@@ -5760,6 +5832,8 @@ mod tests {
         let null = 999_999;
         let map: Vec<_> = (0..128).map(|_| AtomicU32::new(null)).collect();
         let remap = I84Remap {
+            v2: None,
+            identity_only: false,
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
             recycled: Mutex::new(Vec::new()),
@@ -5804,6 +5878,8 @@ mod tests {
         let null = 63;
         let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
         let remap = I84Remap {
+            v2: None,
+            identity_only: false,
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
             recycled: Mutex::new(Vec::new()),
@@ -5844,6 +5920,8 @@ mod tests {
         let null = 63;
         let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
         let remap = I84Remap {
+            v2: None,
+            identity_only: false,
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
             recycled: Mutex::new(Vec::new()),
@@ -5887,6 +5965,8 @@ mod tests {
         let null = 15;
         let map: Vec<_> = (0..128).map(|_| AtomicU32::new(null)).collect();
         let remap = I84Remap {
+            v2: None,
+            identity_only: false,
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
             recycled: Mutex::new(Vec::new()),
@@ -5930,6 +6010,8 @@ mod tests {
         let null = 63;
         let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
         let remap = I84Remap {
+            v2: None,
+            identity_only: false,
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
             recycled: Mutex::new(Vec::new()),
@@ -5971,6 +6053,8 @@ mod tests {
         let null = 63;
         let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
         let remap = I84Remap {
+            v2: None,
+            identity_only: false,
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
             recycled: Mutex::new(Vec::new()),
@@ -6006,6 +6090,8 @@ mod tests {
         let null = 63;
         let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
         let remap = I84Remap {
+            v2: None,
+            identity_only: false,
             assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
             next: AtomicU32::new(0),
             recycled: Mutex::new(Vec::new()),
