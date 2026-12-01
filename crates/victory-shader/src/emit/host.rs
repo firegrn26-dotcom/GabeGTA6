@@ -1582,6 +1582,29 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_inner(root, pso, d, None)
+    }
+
+    /// Synthetic remap test: physical slot zero is the GPU map and the
+    /// provided views occupy physical slots 1..; unspecified title indices
+    /// name the permanent generic sentinel. No title assets are used.
+    pub fn dispatch_remapped(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        entries: &[(u32, usize)],
+    ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_inner(root, pso, d, Some(entries))
+    }
+
+    fn dispatch_inner(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        remap: Option<&[(u32, usize)]>,
+    ) -> Result<Vec<Vec<u32>>, String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1694,7 +1717,12 @@ impl Host {
                 b.Unmap(0, None);
                 Ok(b)
             };
-            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, d.views.len())?;
+            let view_count = if remap.is_some() {
+                super::VIEW_REMAP_HEAP_COUNT as usize
+            } else {
+                d.views.len()
+            };
+            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, view_count)?;
             let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, d.samplers.len())?;
             let view_size = dev
                 .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -1702,11 +1730,59 @@ impl Host {
             let sampler_size =
                 dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
             let mut keep = Vec::new();
+            if let Some(entries) = remap {
+                let mut map = vec![super::VIEW_REMAP_NULL; super::SLOT_STRIDES_COUNT as usize];
+                assert!(d.views.len() < super::VIEW_REMAP_RAW_UAV_NULL as usize);
+                for &(title, physical) in entries {
+                    assert!(physical < d.views.len());
+                    map[title as usize] = physical as u32 + 1;
+                }
+                let map_buffer = upload(&map)?;
+                let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i as usize * view_size,
+                };
+                let raw_srv = |n| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: n,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                dev.CreateShaderResourceView(&map_buffer, Some(&raw_srv(super::SLOT_STRIDES_COUNT)), at(0));
+                dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw_srv(1)), at(super::VIEW_REMAP_RAW_SRV_NULL));
+                let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            NumElements: 1,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                dev.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw_uav), at(super::VIEW_REMAP_RAW_UAV_NULL));
+                let generic = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&generic), at(super::VIEW_REMAP_NULL));
+                keep.push(map_buffer);
+            }
             // UAVs: (resource, dwords or texture size, readback buffer).
             let mut uavs = Vec::new();
             for (i, v) in d.views.iter().enumerate() {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
-                at.ptr += i * view_size;
+                at.ptr += (i + usize::from(remap.is_some())) * view_size;
                 match *v {
                     View::Texture(..) | View::Cube(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
