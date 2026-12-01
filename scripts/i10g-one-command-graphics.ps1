@@ -27,7 +27,7 @@ if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or
     throw 'I10G executable SHA256 does not match the CI manifest.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+$principal = New-Object -TypeName Security.Principal.WindowsPrincipal -ArgumentList $identity
 if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Use ordinary NON-ADMIN PowerShell.' }
 if (Get-Process -Name victory -ErrorAction SilentlyContinue) { throw 'Close existing victory.exe before starting.' }
 $stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8)
