@@ -374,10 +374,19 @@ fn windows() -> bool {
 /// to wait that do not pass through its lists' methods is not known.
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
-        Ok("0") => 0,
-        Ok("2") => 2,
-        _ => 1,
+    *ON.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
+            Ok("0") => 0,
+            Ok("2") => 2,
+            _ => 1,
+        };
+        #[cfg(feature = "diagnostics")]
+        tracing::warn!(
+            batch = mode,
+            window = windows(),
+            "I9.4 effective indirect argument grouping (host mode, not a GPU execution proof)"
+        );
+        mode
     })
 }
 
@@ -1035,6 +1044,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
                     address = format_args!("{address:#x}"),
                     bytes = len,
                     ?rechecked,
+                    remap = ?host.i94_remap_debug(index),
                     ?view,
                     "first view-heap slot/host-copy mismatch (diagnostic only)"
                 );
