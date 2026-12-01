@@ -66,7 +66,7 @@ mod tests {
         for props in [(11, 0), (0x100b, 0), (13, 65536)] {
             assert!(seen.insert(null_slot(props).unwrap()));
         }
-        assert!(seen.iter().all(|&s| s >= NULL_BASE && s < MISSING));
+        assert!(seen.iter().all(|s| (NULL_BASE..MISSING).contains(s)));
         assert_eq!(null_slot((12, 3)), None);
         assert_eq!(null_slot((0x1005, 0x409)), None);
         assert_eq!(ROOT_ENTRIES * MID_ENTRIES * LEAF_ENTRIES, 1 << 21);
