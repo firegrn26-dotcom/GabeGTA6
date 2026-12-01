@@ -6266,7 +6266,7 @@ void main() { result.Store(0, value); }
                 let finished = done_rx.recv_timeout(std::time::Duration::from_secs(10));
                 writer.join().unwrap();
                 assert!(blocked, "descriptor writer ran during the GPU gate");
-                assert_eq!(finished.unwrap(), true);
+                assert!(finished.unwrap());
             });
         } else {
             dispatch(1);
