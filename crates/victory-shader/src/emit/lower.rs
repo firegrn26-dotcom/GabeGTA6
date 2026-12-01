@@ -3723,6 +3723,9 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
         self.s.m.tag(slot, Tag::Clamp);
+        if super::shader::views_versioned() {
+            return Ok(Some((self.s.versioned_word(c, slot, 2), self.s.versioned_word(c, slot, 3))));
+        }
         let three = self.s.m.i32(3);
         let byte = self.s.m.bin(c, Bin::Shl, slot, three);
         let base = self.s.m.i32(VIEW_ADDRESSES);
@@ -8486,6 +8489,11 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
         self.s.m.tag(slot, Tag::Clamp);
+        if super::shader::views_versioned() {
+            let v = self.s.versioned_word(c, slot, 1);
+            self.strides.insert(key, v);
+            return Ok(Some(v));
+        }
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
