@@ -203,6 +203,18 @@ pub fn views_remapped() -> bool {
     VIEWS_REMAPPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// I10G uses a per-binding immutable page-directory root instead of the
+/// live I8.4 upload-map SRV. Kept in the shader cache signature.
+static VIEWS_VERSIONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_views_versioned(on: bool) {
+    VIEWS_VERSIONED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn views_versioned() -> bool {
+    VIEWS_VERSIONED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
@@ -568,7 +580,12 @@ impl Shader {
             let bounded_index = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
             self.m.tag(bounded_index, super::bitcode::Tag::Clamp);
             let physical = self.remapped_host_slot(block, bounded_index);
-            if let Some(null) = remap_raw_null(props.0) {
+            let null = if views_versioned() {
+                super::remap_v2::null_slot(props).or(Some(VIEW_REMAP_NULL))
+            } else {
+                remap_raw_null(props.0)
+            };
+            if let Some(null) = null {
                 let null = self.m.i32(null);
                 let i32t = self.t.i32;
                 // All real physical slots precede the reserved typed nulls.
@@ -622,6 +639,9 @@ impl Shader {
     /// This is deliberately separate from `heap_handle` so the map handle
     /// itself never needs another remap lookup.
     fn remapped_host_slot(&mut self, block: usize, index: V) -> V {
+        if views_versioned() {
+            return self.versioned_word(block, index, 0);
+        }
         let at = self.m.i32(VIEW_REMAP_SLOT);
         let (sampler, nonuniform) = (self.m.bool(false), self.m.bool(false));
         let map = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[at, sampler, nonuniform]);
@@ -634,6 +654,49 @@ impl Shader {
         let result = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret, 139, &[map, byte, undef, mask, alignment]);
         let host = self.m.extract(block, result, 0);
         self.m.cast(block, super::bitcode::Cast::Bitcast, host, self.t.i32)
+    }
+
+    /// One word of an I10G immutable descriptor-map leaf. Index has been
+    /// clamped to SLOT_STRIDES_COUNT. The root is bound separately for each
+    /// shader binding; slot zero is a permanent raw SRV of the page arena.
+    pub(crate) fn versioned_word(&mut self, block: usize, index: V, word: u32) -> V {
+        use super::bitcode::Bin;
+        use super::remap_v2::{LEAF_BITS, MID_BITS};
+        debug_assert!(word < 4);
+        let root = self.root_srv_handle(SLOT_STRIDES);
+        let zero = self.m.i32(VIEW_REMAP_SLOT);
+        let f = self.m.bool(false);
+        let pool = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[zero, f, f]);
+        let pool = self.annotate(block, pool, 11, 0);
+        let hi_shift = self.m.i32(LEAF_BITS + MID_BITS);
+        let mid_shift = self.m.i32(LEAF_BITS);
+        let mid_mask = self.m.i32((1 << MID_BITS) - 1);
+        let leaf_mask = self.m.i32((1 << LEAF_BITS) - 1);
+        let two = self.m.i32(2);
+        let four = self.m.i32(4);
+        let hi = self.m.bin(block, Bin::LShr, index, hi_shift);
+        let hi = self.m.bin(block, Bin::Shl, hi, two);
+        let mid = self.map_dword(block, root, hi);
+        let off = self.m.bin(block, Bin::LShr, index, mid_shift);
+        let off = self.m.bin(block, Bin::And, off, mid_mask);
+        let off = self.m.bin(block, Bin::Shl, off, two);
+        let at = self.m.bin(block, Bin::Add, mid, off);
+        let leaf = self.map_dword(block, pool, at);
+        let off = self.m.bin(block, Bin::And, index, leaf_mask);
+        let off = self.m.bin(block, Bin::Shl, off, four);
+        let at = self.m.bin(block, Bin::Add, leaf, off);
+        let w = self.m.i32(word * 4);
+        let at = self.m.bin(block, Bin::Add, at, w);
+        self.map_dword(block, pool, at)
+    }
+
+    fn map_dword(&mut self, block: usize, handle: V, byte: V) -> V {
+        let undef = self.m.undef(self.t.i32);
+        let mask = self.m.i8(1);
+        let align = self.m.i32(4);
+        let r = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret, 139, &[handle, byte, undef, mask, align]);
+        let f = self.m.extract(block, r, 0);
+        self.m.cast(block, super::bitcode::Cast::Bitcast, f, self.t.i32)
     }
 
     /// The finished container.
