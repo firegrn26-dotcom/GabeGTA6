@@ -1,0 +1,98 @@
+name: I9.5 Pascal Bound Shadow
+
+on:
+  push:
+    branches: [diag-cp02i-i95-bound-buffer-shadow]
+  pull_request:
+    branches: [diag-cp02i-i94-null-remap-invariants]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-i95:
+    name: Windows Pascal bound shadow regression and build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Shader translation and pipeline tests
+        run: cargo test --locked -p victory-shader --lib
+      - name: GPU tests including I9.4 fresh null map and retirement
+        run: cargo test --locked -p victory-gpu --lib
+      - name: I9.4 stale GPU map and recycled slot unit regression
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          i94_new_title_assignment_reasserts_null_until_descriptor_write
+          -- --nocapture
+      - name: WARP compare batched and independent GPU argument clamps
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_D3D12_DEBUG: '1'
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          warp_batch_clamps_as_the_clamp_of_one_does
+          -- --nocapture --test-threads=1
+      - name: WARP I9.4 descriptor publication and I9.0 dynamic reservation
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_D3D12_DEBUG: '1'
+          VICTORY_I84_VIEW_REMAP: '1'
+          VICTORY_I84_VIEW_REMAP_FORCE: '1'
+          GABEGTA6_I86_IDENTITY_LOW_SLOTS: '1'
+          GABEGTA6_I88_RECYCLE_CLEARED_SLOTS: '1'
+          GABEGTA6_I90_COMPACT_IDENTITY_SLOTS: '1'
+          GABEGTA6_I93_DEFER_VIEW_MAP_PUBLISH: '1'
+        run: >-
+          cargo test --locked -p victory-gpu --lib
+          i84_warp_physical_heap_preserves_far_title_indices
+          -- --ignored --nocapture --test-threads=1
+      - name: WARP I9.5 unchanged SRV UAV registry replacement
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_D3D12_DEBUG: '1'
+        run: >-
+          cargo test --locked -p victory-gpu --lib --features diagnostics
+          i95_unchanged_srv_uav_refreshes_original_bound_shadow_on_warp
+          -- --ignored --nocapture --test-threads=1
+      - name: Clippy shaders
+        run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
+      - name: Clippy GPU and diagnostics
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: PowerShell 5.1 scripts and I9.4 parser
+        shell: powershell
+        run: |
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+          $tokens = $null; $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\scripts\i93-one-command-deferred-remap.ps1), [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\scripts\i94-one-command-null-remap.ps1), [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+          $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\scripts\i95-one-command-bound-shadow.ps1), [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+      - name: Build Pascal diagnostic executable
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        shell: pwsh
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package host and scripts; no game files or nested ZIP
+        shell: pwsh
+        run: |
+          $out = 'GabeGTA6-I95-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          $sha = (Get-FileHash target\diag\victory.exe -Algorithm SHA256).Hash
+          $sha | Set-Content -Encoding Ascii "$out\i93-host-sha256.txt"
+          $sha | Set-Content -Encoding Ascii "$out\i94-host-sha256.txt"
+          $sha | Set-Content -Encoding Ascii "$out\i95-host-sha256.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I95-Windows
+          path: GabeGTA6-I95-windows/
