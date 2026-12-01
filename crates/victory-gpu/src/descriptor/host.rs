@@ -187,7 +187,14 @@ impl I84Remap {
         // I9.3: a freshly allocated slot may still contain an old descriptor
         // (or a heap-initialized null). Keep the shader map pointed at the
         // permanent null until the descriptor write finishes on the CPU.
-        if !self.publish_after_write {
+        if self.publish_after_write {
+            // I9.4: a newly assigned title index must expose only the null
+            // descriptor until its CPU descriptor write completes. Explicitly
+            // reset the GPU upload map even when a prior retirement should
+            // already have left it null. A recycled physical slot can still
+            // hold another title's descriptor until that write.
+            self.store(index, self.null);
+        } else {
             self.store(index, physical);
         }
         assigned.store(physical + 1, Release);
@@ -201,6 +208,42 @@ impl I84Remap {
         if let Some(physical) = self.existing(index) {
             self.store(index, physical);
         }
+    }
+
+    /// I9.4: a read-only snapshot for the first persistent host-copy
+    /// mismatch. Never allocates/recycles a descriptor or fixes a race by
+    /// changing the timing of the normal render path.
+    #[cfg(feature = "diagnostics")]
+    fn debug_slot(&self, index: u32) -> Option<String> {
+        use std::sync::atomic::Ordering::Acquire;
+        if index >= victory_shader::emit::SLOT_STRIDES_COUNT {
+            return None;
+        }
+        let assigned = self.assigned.get(index as usize)?.load(Acquire);
+        // SAFETY: the upload buffer holds an aligned AtomicU32 map for the
+        // lifetime of this remap, including after its owning heap retires.
+        let published = unsafe {
+            (*(self.map as *const std::sync::atomic::AtomicU32).add(index as usize))
+                .load(Acquire)
+        };
+        let physical = if index > 0 && index < self.identity_until {
+            Some(index)
+        } else if assigned == 0 || assigned == u32::MAX {
+            None
+        } else {
+            Some(assigned - 1)
+        };
+        let pending = self.pending.get(index as usize).is_some_and(|p| p.load(Acquire));
+        let generation = self.versions.get(index as usize).map_or(0, |v| v.load(Acquire));
+        Some(format!(
+            "physical={physical:?} published={published} null={} busy={} pending={pending} generation={generation} pool={} cleared={} reclaimed={} reused={}",
+            self.null,
+            assigned == u32::MAX,
+            self.pool,
+            self.cleared.load(Acquire),
+            self.reclaimed.load(Acquire),
+            self.reused.load(Acquire),
+        ))
     }
 
     fn existing(&self, index: u32) -> Option<u32> {
@@ -3643,6 +3686,13 @@ impl HostHeap {
         }
     }
 
+    /// I9.4: read-only sparse remap state at a title slot whose host resource
+    /// copy disagrees with the descriptor already in the shader-visible heap.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn i94_remap_debug(&self, index: u32) -> Option<String> {
+        self.i84_remap.as_ref()?.debug_slot(index)
+    }
+
     /// The records last seen of the title's heap, `step` bytes each, held for
     /// threads that compare what they read of its changed pages beside one
     /// another ([`Copied::changes`]; `super::sync_heaps`: the title copies
@@ -5676,6 +5726,49 @@ mod tests {
         assert_eq!(map[5].load(Acquire), null, "recycled descriptor is not published prematurely");
         remap.descriptor_written(5);
         assert_eq!(map[5].load(Acquire), old);
+    }
+
+    #[test]
+    fn i94_new_title_assignment_reasserts_null_until_descriptor_write() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Release}};
+        let null = 63;
+        let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
+        let remap = I84Remap {
+            assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            next: AtomicU32::new(0),
+            recycled: Mutex::new(Vec::new()),
+            versions: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            pending: (0..16).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            recycle_cleared: true,
+            publish_after_write: true,
+            cleared: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            pool: 2,
+            static_at: 4,
+            identity_until: 4,
+            dynamic_at: 6,
+            spill: 62,
+            null,
+            map: map.as_ptr() as usize,
+        };
+        // A stale publication is not expected after retirement, but must
+        // never be exposed to a new title index even if it is observed.
+        map[5].store(12, Release);
+        let physical = remap.title_slot(5);
+        assert_eq!(physical, 4);
+        assert_eq!(map[5].load(Acquire), null, "unwritten slot remains GPU-null");
+        remap.descriptor_written(5);
+        assert_eq!(map[5].load(Acquire), physical);
+
+        let (old, version) = remap.cleared(5).unwrap();
+        assert!(remap.reclaim(5, old, version));
+        assert_eq!(map[5].load(Acquire), null);
+        map[6].store(12, Release);
+        assert_eq!(remap.title_slot(6), old, "recycled physical slot");
+        assert_eq!(map[6].load(Acquire), null, "recycled slot stays null until written");
+        remap.descriptor_written(6);
+        assert_eq!(map[6].load(Acquire), old);
     }
 
     #[test]
