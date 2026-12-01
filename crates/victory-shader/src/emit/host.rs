@@ -1730,14 +1730,46 @@ impl Host {
             let sampler_size =
                 dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
             let mut keep = Vec::new();
+            let mut versioned_root = None;
             if let Some(entries) = remap {
-                let mut map = vec![super::VIEW_REMAP_NULL; super::SLOT_STRIDES_COUNT as usize];
+                use super::remap_v2 as abi;
+                let paged = super::views_versioned();
+                let mut map = if paged {
+                    let page = (abi::PAGE_BYTES / 4) as usize;
+                    let mut words = vec![0; page * 3];
+                    for i in 0..abi::LEAF_ENTRIES { words[4*i] = abi::MISSING; }
+                    words[page*2..page*3].fill(abi::PAGE_BYTES);
+                    words
+                } else { vec![super::VIEW_REMAP_NULL; super::SLOT_STRIDES_COUNT as usize] };
                 assert!(d.views.len() < super::VIEW_REMAP_RAW_UAV_NULL as usize);
                 for &(title, physical) in entries {
                     assert!(physical < d.views.len());
-                    map[title as usize] = physical as u32 + 1;
+                    if paged {
+                        let page = (abi::PAGE_BYTES / 4) as usize;
+                        let title = title as usize;
+                        let a = title >> (abi::LEAF_BITS + abi::MID_BITS);
+                        let b = (title >> abi::LEAF_BITS) & (abi::MID_ENTRIES - 1);
+                        let c = title & (abi::LEAF_ENTRIES - 1);
+                        let root_at = page * 2 + a;
+                        if map[root_at] == abi::PAGE_BYTES {
+                            map[root_at] = (map.len() * 4) as u32;
+                            map.resize(map.len() + page, 0);
+                        }
+                        let mid_at = map[root_at] as usize / 4 + b;
+                        if map[mid_at] == 0 {
+                            map[mid_at] = (map.len() * 4) as u32;
+                            let start = map.len();
+                            map.resize(start + page, 0);
+                            for i in 0..abi::LEAF_ENTRIES { map[start+4*i] = abi::MISSING; }
+                        }
+                        let leaf_at = map[mid_at] as usize / 4 + 4*c;
+                        map[leaf_at] = physical as u32 + 1;
+                    } else { map[title as usize] = physical as u32 + 1; }
                 }
                 let map_buffer = upload(&map)?;
+                if paged {
+                    versioned_root = Some(map_buffer.GetGPUVirtualAddress() + u64::from(2 * abi::PAGE_BYTES));
+                }
                 let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i as usize * view_size,
                 };
@@ -1753,7 +1785,7 @@ impl Host {
                         },
                     },
                 };
-                dev.CreateShaderResourceView(&map_buffer, Some(&raw_srv(super::SLOT_STRIDES_COUNT)), at(0));
+                dev.CreateShaderResourceView(&map_buffer, Some(&raw_srv(map.len() as u32)), at(0));
                 dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw_srv(1)), at(super::VIEW_REMAP_RAW_SRV_NULL));
                 let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
@@ -2023,6 +2055,7 @@ impl Host {
                     }
                 }
             }
+            if let Some(gpu) = versioned_root { list.SetComputeRootShaderResourceView(1, gpu); }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
             for (r, size, n, rb) in &uavs {
