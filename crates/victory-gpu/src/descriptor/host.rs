@@ -428,7 +428,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: Box<[Mutex<SlotOwner>]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2146,7 +2146,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept: (0..count + extra).map(|_| Mutex::new(SlotOwner::default())).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3374,28 +3374,60 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.keep_bound(index, resource, None);
+    }
+
+    /// The descriptor owner and its buffer-copy identity change together.
+    /// Keep the old copy through the existing submission retirement path;
+    /// never rewrite a shader-visible descriptor merely to refresh its data.
+    fn keep_bound(&self, index: u32, resource: Kept, bound: Option<BoundBuffer>) {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
-        let old = {
+        let (old, same_resource, same_shadow) = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
+            let same_resource = slot.resource.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw);
+            let same_shadow = match (&slot.bound, &bound) {
+                (Some((a, ..)), Some((b, ..))) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            let old = std::mem::replace(&mut *slot, SlotOwner { resource, bound });
+            (old, same_resource, same_shadow)
         };
-        // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        if !same_resource && let Some(resource) = old.resource {
+            crate::host::retire_resource(resource);
+        }
+        if !same_shadow && let Some((shadow, ..)) = old.bound {
+            crate::host::retire(shadow);
         }
     }
 
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).resource.clone()
+    }
+
+    /// Snapshot the original buffer-copy identity under the same title-slot
+    /// lock used by mirror. A concurrent change of record must not cause us
+    /// to use its new owner's range for the old view. The caller retains the
+    /// Arc; the existing descriptor-in-flight synchronization is unchanged.
+    pub(crate) fn bound_buffer_copy(&self, index: u32, view: &View) -> Option<BoundBuffer> {
+        view_elements(view)?;
+        let _held = self.made.lock(index);
+        let key = self.made.get(index)?;
+        if key == 0 || view_at(key as u32, (key >> 32) as u32).as_ref() != Some(view) {
+            return None;
+        }
+        let bound = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).bound.clone()?;
+        #[cfg(feature = "diagnostics")]
+        {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(index, bytes = bound.2, "I9.5 exact bound shadow refresh active");
+            }
+        }
+        Some(bound)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -3923,10 +3955,11 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
+            let mut bound = None;
             let kept = if later {
                 None
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                make_twinned_bound(&view, self.at(index), self.twin(index), &mut bound)
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -3935,7 +3968,7 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep_bound(index, kept.flatten(), bound);
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -4281,6 +4314,16 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
 
+/// I9.5: the actual host copy and range chosen while creating a buffer
+/// descriptor, not a second lookup in the mutable title-buffer registry.
+pub(crate) type BoundBuffer = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+#[derive(Default)]
+struct SlotOwner {
+    resource: Kept,
+    bound: Option<BoundBuffer>,
+}
+
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
 /// its first dword and its dwords. Translated shaders read untyped buffers
@@ -4409,6 +4452,7 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    bound: &mut Option<BoundBuffer>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
@@ -4417,7 +4461,8 @@ fn buffer_srv(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let bytes = u64::from(own.NumElements) * unit;
+    let home = view_home(shadow.clone(), start, bytes, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -4502,7 +4547,9 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    let resource = shadow.buffer.clone();
+    *bound = Some((shadow, start, bytes));
+    Some(Some(resource))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -4516,6 +4563,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    bound: &mut Option<BoundBuffer>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
@@ -4533,7 +4581,8 @@ fn buffer_uav(
     let own = unsafe { &mut desc.Anonymous.Buffer };
     let start = address + own.FirstElement * unit;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let bytes = u64::from(own.NumElements) * unit;
+    let home = view_home(shadow.clone(), start, bytes, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -4626,7 +4675,9 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    let resource = shadow.buffer.clone();
+    *bound = Some((shadow, start, bytes));
+    Some(Some(resource))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -4838,6 +4889,15 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_twinned_bound(view, at, twin, &mut None)
+}
+
+fn make_twinned_bound(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    bound: &mut Option<BoundBuffer>,
+) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4954,7 +5014,7 @@ fn make_twinned(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, bound)
             } else {
                 None
             }
@@ -4964,7 +5024,7 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, bound)
                     }
                     _ => None,
                 };
@@ -5082,9 +5142,9 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin, bound)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin, bound)
             }
         }
     }
@@ -6656,6 +6716,63 @@ void main() { result.Store(0, value); }
         assert!(off_elements(56, 56, false, 0, false));
         assert!(!off_elements(56, 56, false, 0, true));
         assert!(!off_elements(112, 56, false, 0, false));
+    }
+
+    /// I9.5 regression: unchanged title descriptor, different registry owner.
+    /// The legacy lookup really does select a different D3D12 resource, but
+    /// the bound snapshot must still name the resource in the existing slot.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run separately on Windows WARP"]
+    fn i95_unchanged_srv_uav_refreshes_original_bound_shadow_on_warp() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        let heap = HostHeap::new(false, 2).expect("WARP shader-visible heap");
+        let memory = vec![0u64; 1 << 13];
+        let base = (memory.as_ptr() as u64).next_multiple_of(4096);
+        for (index, unordered) in [(0u32, false), (1, true)] {
+            let start = base + u64::from(index) * 4096;
+            let old_key = start as usize;
+            let new_key = old_key + 1;
+            let resource: [u32; 14] = [1, 0, 0, 0, 256, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            let words = if unordered {
+                [39, 1, 0, 0, 32, 0, 0, 0, 1, 0]
+            } else {
+                [39, 1, 5768, 0, 0, 0, 32, 0, 1, 0]
+            };
+            desc[..10].copy_from_slice(&words);
+            (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+            let view = View::Placed(unordered, resource, desc);
+            let [view_index, generation] = super::super::words_for(view.clone());
+            let record = [VIEW_TAG, view_index, generation];
+            let handle = std::ptr::from_ref(&record) as u64;
+            crate::shadow::register(old_key, start, 256);
+            let original = crate::shadow::find(start, 256).expect("first resource");
+            assert_eq!(heap.mirror(index, handle, true), Some(view.clone()));
+            assert_eq!(heap.shows(index, &original.buffer), Some(true));
+
+            crate::shadow::unregister(old_key, start);
+            crate::shadow::register(new_key, start, 256);
+            let replacement = crate::shadow::find(start, 256).expect("second resource");
+            assert_ne!(original.buffer, replacement.buffer);
+            assert_eq!(heap.mirror(index, handle, true), Some(view.clone()));
+            let (legacy, ..) = buffer_copy(&view).expect("legacy lookup");
+            assert_eq!(legacy.buffer, replacement.buffer);
+            assert_eq!(heap.shows(index, &legacy.buffer), Some(false));
+
+            let (bound, address, bytes) = heap.bound_buffer_copy(index, &view).expect("bound owner");
+            assert_eq!((address, bytes), (start, 128));
+            assert!(std::sync::Arc::ptr_eq(&bound, &original));
+            assert_eq!(heap.shows(index, &bound.buffer), Some(true));
+            let clear = [0u32; 3];
+            assert_eq!(heap.mirror(index, std::ptr::from_ref(&clear) as u64, true), None);
+            assert!(heap.bound_buffer_copy(index, &view).is_none());
+            assert_eq!(heap.mirror(index, handle, true), Some(view.clone()));
+            let (rewritten, ..) = heap.bound_buffer_copy(index, &view).expect("rewritten owner");
+            assert!(std::sync::Arc::ptr_eq(&rewritten, &replacement));
+            let _ = heap.mirror(index, std::ptr::from_ref(&clear) as u64, true);
+            crate::shadow::unregister(new_key, start);
+        }
     }
 
     /// Such a view is made on a copy of its own bytes, and that copy is the one
