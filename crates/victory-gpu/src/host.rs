@@ -18,6 +18,71 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+/// I9.7 diagnostic: exclude CPU shader-visible descriptor and remap
+/// metadata mutations from the interval in which the title GPU lists run.
+/// This is intentionally a conservative fence gate, not a versioned heap.
+/// Nested CPU-side operations (put -> allocation -> publication) share the
+/// outer guard, without acquiring the mutex twice.
+static I97_DESCRIPTOR_GATE: Mutex<()> = Mutex::new(());
+thread_local! {
+    static I97_GATE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+static I97_GPU_SUBMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static I97_BLOCKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn i97_descriptor_gate_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GABEGTA6_I97_DESCRIPTOR_FENCE_GATE")
+        .is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(crate) struct I97DescriptorGuard {
+    lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+impl Drop for I97DescriptorGuard {
+    fn drop(&mut self) {
+        I97_GATE_DEPTH.with(|depth| {
+            let n = depth.get();
+            debug_assert!(n > 0);
+            debug_assert!(self.lock.is_none() || n == 1, "I9.7 guard nesting order");
+            depth.set(n - 1);
+        });
+    }
+}
+pub(crate) fn i97_descriptor_gate() -> Option<I97DescriptorGuard> {
+    if !i97_descriptor_gate_on() {
+        return None;
+    }
+    let lock = I97_GATE_DEPTH.with(|depth| {
+        let n = depth.get();
+        let lock = (n == 0).then(|| match I97_DESCRIPTOR_GATE.try_lock() {
+            Ok(lock) => lock,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                I97_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                I97_DESCRIPTOR_GATE.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        });
+        depth.set(n + 1);
+        lock
+    });
+    Some(I97DescriptorGuard { lock })
+}
+
+pub(crate) fn i97_gpu_gate() -> Option<I97DescriptorGuard> {
+    if !i97_descriptor_gate_on() {
+        return None;
+    }
+    assert_eq!(I97_GATE_DEPTH.with(|depth| depth.get()), 0, "I9.7 GPU send inside descriptor mutation");
+    let gate = i97_descriptor_gate();
+    let n = I97_GPU_SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(submissions = n, blocked = I97_BLOCKED.load(Ordering::Relaxed),
+            "I9.7 fence-protected descriptor gate active");
+    }
+    gate
+}
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -6061,6 +6126,10 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // I9.7 keeps the existing late submission/copy-back path,
+            // but waits for its GPU fence before descriptor writers resume.
+            // Never take this gate during preparation (which writes views).
+            let i97_gate = i97_gpu_gate();
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6070,6 +6139,28 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            if i97_gate.is_some() && signalled.is_ok() {
+                // SAFETY: this event and fence are used under submitted.
+                unsafe {
+                    let waited = self.fence.SetEventOnCompletion(*submitted, self.event);
+                    if waited.is_ok() {
+                        WaitForSingleObject(self.event, INFINITE);
+                    }
+                    // Device removal also ends GPU access. Let the usual
+                    // removal report/landing path diagnose that failure.
+                    if self.fence.GetCompletedValue() < *submitted
+                        && self.device.GetDeviceRemovedReason().is_ok()
+                    {
+                        fail(format_args!("I9.7 late fence did not complete: {waited:?}"));
+                    }
+                }
+            }
+            if i97_gate.is_some() && signalled.is_err()
+                && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+            {
+                fail(format_args!("I9.7 late fence signal failed: {signalled:?}"));
+            }
+            drop(i97_gate);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -6122,6 +6213,7 @@ impl Host {
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
+            let i97_gate = i97_gpu_gate();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
@@ -6143,7 +6235,13 @@ impl Host {
                     }
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
+                if i97_gate.is_some() && self.fence.GetCompletedValue() < *submitted
+                    && self.device.GetDeviceRemovedReason().is_ok()
+                {
+                    fail(format_args!("I9.7 synchronous fence did not complete"));
+                }
             }
+            drop(i97_gate);
             // With timing on each group is one of `runs` (and the compare
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
