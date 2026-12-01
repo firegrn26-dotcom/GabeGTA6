@@ -381,6 +381,42 @@ fn batches() -> u8 {
     })
 }
 
+/// I9.1 DRED found the first unfinished Pascal command at an ordinary
+/// ExecuteIndirect DRAW (not a mesh or compute dispatch), in host list 526:
+/// vertex b33a788ba3adc9bf / pixel 0fc6cbeb2f7104f6. It is not yet
+/// known whether its shader, descriptors or the shared argument batch is
+/// responsible. I9.2 retains the draw and its shaders, but gives *only*
+/// this pipeline a freshly bounded GPU argument with the full UAV and
+/// INDIRECT_ARGUMENT barriers instead of sharing the earlier batch.
+fn i92_suspect_indirect_draw(kind: u32, pipeline: &str) -> bool {
+    kind == 0 && pipeline == "[vertex b33a788ba3adc9bf, pixel 0fc6cbeb2f7104f6]"
+}
+
+fn i92_serial_indirect_draw(kind: u32, pipeline: &str) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            let enabled = std::env::var("GABEGTA6_I92_SERIAL_SUSPECT_DRAW")
+                .is_ok_and(|value| value.trim() == "1");
+            if enabled {
+                tracing::warn!("I9.2 Pascal suspect indirect DRAW isolation ON; other passes unchanged");
+            }
+            enabled
+        });
+        if enabled && i92_suspect_indirect_draw(kind, pipeline) {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::warn!(pipeline, "I9.2 suspect ExecuteIndirect DRAW uses standalone GPU clamp and barriers");
+            });
+            return true;
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (kind, pipeline);
+    false
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -4853,6 +4889,14 @@ impl State {
             ));
             return false;
         }
+        // DRED localized the Pascal TDR to one indirect DRAW on the I9.0
+        // picture. End the shared argument batch before this execution so
+        // the GPU clamp re-reads its argument after previous shader writes,
+        // with explicit waits, while keeping the pixel/vertex pass itself.
+        let i92_serial = i92_serial_indirect_draw(kind, &p.name);
+        if i92_serial {
+            self.batch = None;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -4880,7 +4924,7 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if !i92_serial && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
@@ -5674,7 +5718,18 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Root, State, staging_budget_per_frame};
+    use super::{Root, State, i92_suspect_indirect_draw, staging_budget_per_frame};
+
+    #[test]
+    fn i92_pascal_indirect_guard_matches_only_the_dred_draw() {
+        let suspect = "[vertex b33a788ba3adc9bf, pixel 0fc6cbeb2f7104f6]";
+        assert!(i92_suspect_indirect_draw(0, suspect));
+        assert!(!i92_suspect_indirect_draw(1, suspect));
+        assert!(!i92_suspect_indirect_draw(2, suspect));
+        assert!(!i92_suspect_indirect_draw(10, suspect));
+        assert!(!i92_suspect_indirect_draw(0, "[vertex 7046d635e0a3ea4b, pixel 37849edc52ccf0e0]"));
+        assert!(!i92_suspect_indirect_draw(0, "[vertex b33a788ba3adc9bf, pixel 37849edc52ccf0e0]"));
+    }
 
     #[test]
     fn console_root_arguments_reject_oversized_slots_and_constant_ranges() {
