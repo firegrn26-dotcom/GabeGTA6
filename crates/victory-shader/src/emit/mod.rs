@@ -2592,6 +2592,17 @@ mod tests {
                 out_dword += 1;
             }
         }
+        let remap = views_remapped();
+        if remap {
+            // After writing the valid output, issue another raw UAV store
+            // through logical descriptor 2, which has no physical mapping.
+            // Reuse the same descriptor registers and last output value.
+            words.extend_from_slice(&[
+                0xF408_0302, 0xFA00_0040, // s_load_dwordx4 s[12:15], table+64
+                0x38 << 26 | 0x1C << 18, // buffer_store_dword at offset zero
+                0x80 << 24 | (12 >> 2) << 16 | 1 << 8,
+            ]);
+        }
         words.push(0xBF81_0000); // s_endpgm
         let table = |kind, at| crate::UsedResource {
             kind,
@@ -2603,6 +2614,10 @@ mod tests {
             user_data: 4,
             slot: 1,
         };
+        let mut used = vec![table(crate::ResourceType::Srv, 0), table(crate::ResourceType::Uav, 8)];
+        if remap {
+            used.push(table(crate::ResourceType::Uav, 16));
+        }
         let native = super::NativeProgram {
             stage: super::HwStage::Cs,
             wave64: false,
@@ -2625,7 +2640,7 @@ mod tests {
                     slot: 1,
                 },
             ],
-            used: vec![table(crate::ResourceType::Srv, 0), table(crate::ResourceType::Uav, 8)],
+            used,
             io: crate::native::StageIo::Cs(crate::native::ComputeIo {
                 rsrc2: 5 << 1,
                 threads: [1, 1, 1],
@@ -2657,9 +2672,13 @@ mod tests {
             v.validate(&mut dxil).unwrap();
         }
         let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let Ok(host) = super::host::Host::new(true) else {
-            eprintln!("no software adapter; the dispatch is skipped");
-            return;
+        let host = match super::host::Host::new(true) {
+            Ok(host) => host,
+            Err(error) if remap => panic!("I9.6 requires WARP: {error}"),
+            Err(_) => {
+                eprintln!("no software adapter; the dispatch is skipped");
+                return;
+            }
         };
         let cs = super::HostShader {
             stage: super::HwStage::Cs,
@@ -2680,24 +2699,23 @@ mod tests {
             if byte.is_multiple_of(4) && byte + 4 <= 4 * data.len() as u64 { data[(byte / 4) as usize] } else { 0 }
         };
         for (s0, s1) in [(0u32, 0u32), (16, 0), (24, 4), (40, 28), (48, 44), (8, 12)] {
-            let out = host
-                .dispatch(
-                    &root,
-                    &pso,
-                    &super::host::Dispatch {
-                        roots: vec![(0, super::host::Root::Constants(vec![s0, s1, 0, 0, 0]))],
-                        views: &[
-                            super::host::View::Buffer {
-                                data: &data,
-                                stride: super::host::Stride::Raw,
-                            },
-                            super::host::View::RawUav(32),
-                        ],
-                        samplers: &[],
-                        groups: [1, 1, 1],
+            let bindings = super::host::Dispatch {
+                roots: vec![(0, super::host::Root::Constants(vec![s0, s1, 0, 0, 0]))],
+                views: &[
+                    super::host::View::Buffer {
+                        data: &data,
+                        stride: super::host::Stride::Raw,
                     },
-                )
-                .unwrap();
+                    super::host::View::RawUav(32),
+                ],
+                samplers: &[],
+                groups: [1, 1, 1],
+            };
+            let out = if remap {
+                host.dispatch_remapped(&root, &pso, &bindings, &[(0, 0), (1, 1)])
+            } else {
+                host.dispatch(&root, &pso, &bindings)
+            }.unwrap();
             let starts = [u64::from(s0), 8, u64::from(s1) + 4];
             let mut want = Vec::new();
             for (&(_, n), start) in LOADS.iter().zip(starts) {
@@ -2705,7 +2723,24 @@ mod tests {
             }
             eprintln!("offsets {s0} and {s1}, four dwords a call: {wide}: {:x?}", &out[0][..28]);
             assert_eq!(out[0][..28], want[..], "offsets {s0} and {s1}, four dwords a call: {wide}");
+            if remap {
+                // Both the raw SRV (logical 0) and the extra raw UAV
+                // (logical 2) are absent. Logical 1 remains a valid
+                // output. All scalar reads must return zero.
+                let missing = host.dispatch_remapped(&root, &pso, &bindings, &[(1, 1)]).unwrap();
+                assert_eq!(missing[0][..28], [0; 28], "unmapped raw SRV reads zero");
+            }
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "changes the global shader-host mode; run alone with --test-threads=1"]
+    fn i96_remapped_raw_nulls_execute_on_warp() {
+        let before = views_remapped();
+        set_views_remapped(true);
+        scalar_buffer_loads_read_the_same_dwords_one_call_or_four();
+        set_views_remapped(before);
     }
 
     /// Renderer port 5 (`VICTORY_PORT_CBV=1`): a table's constant buffer is
