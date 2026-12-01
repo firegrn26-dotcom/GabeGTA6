@@ -663,6 +663,7 @@ impl Shader {
         use super::bitcode::Bin;
         use super::remap_v2::{LEAF_BITS, MID_BITS};
         debug_assert!(word < 4);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
         let root = self.root_srv_handle(SLOT_STRIDES);
         let zero = self.m.i32(VIEW_REMAP_SLOT);
         let f = self.m.bool(false);
