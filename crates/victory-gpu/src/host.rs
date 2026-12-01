@@ -1007,6 +1007,10 @@ fn create() -> windows::core::Result<Host> {
                     markers = dred_on(),
                     "crash tracing on (device-removed data)"
                 );
+                if let Some(mode) = i91_dred_override() {
+                    tracing::warn!(mode,
+                        "I9.1 DRED auto-breadcrumbs override ON (GPU device-hang command localization)");
+                }
             } else {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
@@ -1893,9 +1897,35 @@ fn record_twin_copy(
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
+fn i91_dred_mode(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "light" => Some("light"),
+        "full" => Some("full"),
+        _ => None,
+    }
+}
+
+/// A project-prefixed opt-in survives the PowerShell launcher's explicit
+/// `VICTORY_D3D12_DRED=faults` profile. The I9.1 runner uses `light`: the
+/// original renderer/heap flags stay identical to I9.0, but a GPU removal
+/// can report the unfinished command and the pipeline names in its list.
+fn i91_dred_override() -> Option<&'static str> {
+    static MODE: OnceLock<Option<&'static str>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        i91_dred_mode(&std::env::var("GABEGTA6_I91_DRED_MODE").unwrap_or_default())
+    })
+}
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && (i91_dred_override() == Some("full")
+                || (i91_dred_override().is_none()
+                    && crate::switch::on("VICTORY_D3D12_DRED")
+                    && !dred_faults()
+                    && !dred_light()))
+    })
 }
 
 /// Breadcrumbs and the faulting address, but no markers and no texts
@@ -1905,7 +1935,10 @@ pub(crate) fn dred_on() -> bool {
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
+        cfg!(feature = "diagnostics")
+            && (i91_dred_override() == Some("light")
+                || (i91_dred_override().is_none()
+                    && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")))
     })
 }
 
@@ -1920,7 +1953,9 @@ pub(crate) fn dred_any() -> bool {
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
+        cfg!(feature = "diagnostics")
+            && i91_dred_override().is_none()
+            && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
     })
 }
 
@@ -10564,8 +10599,17 @@ fn stopped_command(
 
 #[cfg(test)]
 mod breadcrumbs {
-    use super::stopped_command;
+    use super::{i91_dred_mode, stopped_command};
     use windows::Win32::Graphics::Direct3D12::D3D12_AUTO_BREADCRUMB_OP;
+
+    #[test]
+    fn i91_dred_mode_is_strictly_opt_in() {
+        assert_eq!(i91_dred_mode(""), None);
+        assert_eq!(i91_dred_mode("faults"), None);
+        assert_eq!(i91_dred_mode("light"), Some("light"));
+        assert_eq!(i91_dred_mode(" full "), Some("full"));
+        assert_eq!(i91_dred_mode("all"), None);
+    }
 
     /// The op named is the first one that had *not* completed, at a
     /// zero-based index. This holds when none ran and when the last
