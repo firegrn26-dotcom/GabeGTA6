@@ -426,6 +426,28 @@ fn i92_serial_indirect_draw(kind: u32, pipeline: &str) -> bool {
     false
 }
 
+/// I9.8: isolate only the repeatedly unfinished ordinary DRAW, not all
+/// pipelines sharing either shader, and not direct draws or mesh work.
+/// Disabled by default; this is a localization experiment, not a fix.
+#[cfg(any(test, feature = "diagnostics"))]
+fn i98_selected_draw(mode: &str, kind: u32, pipeline: &str) -> bool {
+    mode == "skip"
+        && kind == 0
+        && pipeline == "[vertex 35ae5ac539b11bdb, pixel ab3e927611ba3404]"
+}
+
+#[cfg(feature = "diagnostics")]
+fn i98_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        let mode = std::env::var("GABEGTA6_I98_TARGET_DRAW").unwrap_or_default();
+        if mode == "skip" {
+            tracing::warn!("I9.8 exact indirect DRAW isolation enabled (diagnostic only)");
+        }
+        mode
+    })
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -4900,6 +4922,76 @@ impl State {
             ));
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        if i98_selected_draw(i98_mode(), kind, &p.name) {
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            // Do not wait for Present: a TDR can prevent the next heartbeat.
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    skipped = n, frame = crate::queue::presented(),
+                    kind, stride, max, has_count = count.is_some(),
+                    topology = self.topology, rectangles = p.rects,
+                    pipeline = %p.name,
+                    "I9.8 selected indirect DRAW skipped before clamp"
+                );
+            }
+            if n == 1 {
+                // Static shader metadata only: no game shader binaries,
+                // descriptor contents, constant data or memory dumps.
+                for stage in &p.stages {
+                    let t = stage.translated();
+                    tracing::info!(
+                        hash = %stage.shader.hash, stage = stage.shader.stage,
+                        dxil_bytes = t.host.dxil.len(), resources = t.used.len(),
+                        user_data = t.host.user_data.len(), samplers = t.host.samplers.len(),
+                        stores = t.stores, stores_by_address = t.stores_by_address,
+                        root_cbvs = ?t.host.root_cbvs, root_srvs = ?t.host.root_srvs,
+                        root_uavs = ?t.host.root_uavs,
+                        root_indexed_views = ?t.host.root_indexed_views,
+                        "I9.8 selected shader interface"
+                    );
+                    if let Some(programs) = stage.shader.programs() {
+                        for program in programs.iter().take(8) {
+                            tracing::info!(
+                                hash = %stage.shader.hash, stage = ?program.stage,
+                                wave64 = program.wave64, vgprs = program.vgprs,
+                                code_bytes = program.code.len(), root_parameters = program.layout.len(),
+                                "I9.8 selected native program shape"
+                            );
+                        }
+                    }
+                    // These are statically declared table entries, resolved
+                    // against the title's current graphics roots at record
+                    // time, NOT a report of actual shader GPU accesses.
+                    for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler).take(64) {
+                        let handle = match self.roots_ref(false).get(usize::from(u.slot)) {
+                            Some(Root::Table(table)) => table.checked_add(u64::from(u.table_offset_dwords) * 4),
+                            _ => None,
+                        };
+                        let resolved = handle.and_then(|h| self.heap_of(h).and_then(|heap| heap.index(h).map(|index| (h, index))));
+                        let actual = resolved.and_then(|(h, _)| crate::descriptor::view(h));
+                        let actual_kind = match actual.as_ref() {
+                            Some(View::Constant(..)) => "CBV",
+                            Some(v) => match view_kind(v) {
+                                Some(ResourceType::Srv) => "SRV",
+                                Some(ResourceType::Uav) => "UAV",
+                                _ => "other",
+                            },
+                            None => "none",
+                        };
+                        tracing::info!(
+                            hash = %stage.shader.hash, expected = ?u.kind,
+                            root_slot = u.slot, offset_dwords = u.table_offset_dwords,
+                            title_slot = ?resolved.map(|(_, index)| index),
+                            actual_kind, "I9.8 declared table entry at record time"
+                        );
+                    }
+                }
+            }
+            crate::pipeline::note_why("I9.8 selected indirect DRAW skipped".into());
+            return false;
+        }
         // DRED localized the Pascal TDR to one indirect DRAW on the I9.0
         // picture. End the shared argument batch before this execution so
         // the GPU clamp re-reads its argument after previous shader writes,
@@ -5739,6 +5831,25 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{Root, State, i92_suspect_indirect_draw, staging_budget_per_frame};
+
+    #[test]
+    fn i98_isolation_matches_only_exact_pair_and_ordinary_indirect_draw() {
+        let pair = "[vertex 35ae5ac539b11bdb, pixel ab3e927611ba3404]";
+        assert!(super::i98_selected_draw("skip", 0, pair));
+        for mode in ["", "0", "1", "observe", "SKIP"] {
+            assert!(!super::i98_selected_draw(mode, 0, pair));
+        }
+        for kind in [1, 2, 10] {
+            assert!(!super::i98_selected_draw("skip", kind, pair));
+        }
+        for other in [
+            "[vertex 35ae5ac539b11bdb, pixel 38668962b61c8464]",
+            "[vertex c6a7e6643a363179, pixel ab3e927611ba3404]",
+            "[vertex c6a7e6643a363179, pixel 38668962b61c8464]",
+        ] {
+            assert!(!super::i98_selected_draw("skip", 0, other));
+        }
+    }
 
     #[test]
     fn i92_pascal_indirect_guard_matches_only_the_dred_draw() {
