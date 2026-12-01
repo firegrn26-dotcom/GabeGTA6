@@ -3590,10 +3590,10 @@ impl HostHeap {
     /// I9.3: make the GPU index map visible only after a host descriptor
     /// has been written, never at the earlier point of slot allocation.
     fn publish_title_slot(&self, index: u32) {
-        if index < self.count {
-            if let Some(remap) = &self.i84_remap {
-                remap.descriptor_written(index);
-            }
+        if index < self.count
+            && let Some(remap) = &self.i84_remap
+        {
+            remap.descriptor_written(index);
         }
     }
 
