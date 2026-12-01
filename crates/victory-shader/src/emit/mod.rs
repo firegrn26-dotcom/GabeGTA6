@@ -2696,15 +2696,17 @@ mod tests {
             root_indexed_views: Vec::new(),
             mesh_compute: None,
         };
+        if views_versioned() { assert_eq!(cs.root_srvs, [SLOT_STRIDES]); }
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
         let data: Vec<u32> = (0..12u32).map(|i| 0x1111_1111u32.wrapping_mul(i + 1) ^ 0x8000_0000).collect();
         let dword = |byte: u64| -> u32 {
             if byte.is_multiple_of(4) && byte + 4 <= 4 * data.len() as u64 { data[(byte / 4) as usize] } else { 0 }
         };
+        let base = if views_versioned() { 1_200_000 } else { 0 };
         for (s0, s1) in [(0u32, 0u32), (16, 0), (24, 4), (40, 28), (48, 44), (8, 12)] {
             let bindings = super::host::Dispatch {
-                roots: vec![(0, super::host::Root::Constants(vec![s0, s1, 0, 0, 0]))],
+                roots: vec![(0, super::host::Root::Constants(vec![s0, s1, 0, 0, base * 32]))],
                 views: &[
                     super::host::View::Buffer {
                         data: &data,
@@ -2716,7 +2718,7 @@ mod tests {
                 groups: [1, 1, 1],
             };
             let out = if remap {
-                host.dispatch_remapped(&root, &pso, &bindings, &[(0, 0), (1, 1)])
+                host.dispatch_remapped(&root, &pso, &bindings, &[(base, 0), (base+1, 1)])
             } else {
                 host.dispatch(&root, &pso, &bindings)
             }.unwrap();
@@ -2731,10 +2733,21 @@ mod tests {
                 // Both the raw SRV (logical 0) and the extra raw UAV
                 // (logical 2) are absent. Logical 1 remains a valid
                 // output. All scalar reads must return zero.
-                let missing = host.dispatch_remapped(&root, &pso, &bindings, &[(1, 1)]).unwrap();
+                let missing = host.dispatch_remapped(&root, &pso, &bindings, &[(base+1, 1)]).unwrap();
                 assert_eq!(missing[0][..28], [0; 28], "unmapped raw SRV reads zero");
             }
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "changes the global shader-host mode; run alone with --test-threads=1"]
+    fn i10g_versioned_raw_nulls_execute_on_warp() {
+        set_views_remapped(true);
+        set_views_versioned(true);
+        scalar_buffer_loads_read_the_same_dwords_one_call_or_four();
+        set_views_versioned(false);
+        set_views_remapped(false);
     }
 
     #[test]
