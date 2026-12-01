@@ -1025,7 +1025,8 @@ fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        let i10g_validation = std::env::var("GABEGTA6_I10G_VALIDATION").as_deref() == Ok("1");
+        let debug = cfg!(feature = "diagnostics") && (crate::switch::on("VICTORY_D3D12_DEBUG") || i10g_validation);
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -1036,7 +1037,7 @@ fn create() -> windows::core::Result<Host> {
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if crate::switch::on("VICTORY_D3D12_GBV")
+            if (crate::switch::on("VICTORY_D3D12_GBV") || i10g_validation)
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
