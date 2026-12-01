@@ -2254,6 +2254,103 @@ impl HostHeap {
         Some(h)
     }
 
+    /// Initialize permanent nulls in the reserved, never-allocated tail.
+    /// The shader chooses the slot from its declared DXIL resource props.
+    fn i10g_null_catalog(&self) {
+        use victory_shader::emit::remap_v2 as abi;
+        let Some(host) = host() else { return };
+        let device = &host.device;
+        for uav in [false, true] {
+            for kind in 1..=10 {
+                for component in [9, 4, 5, 7] {
+                    for count in 1..=4 {
+                        let props = (kind | if uav { 0x1000 } else { 0 }, component | count << 8);
+                        let Some(slot) = abi::null_slot(props) else { continue };
+                        let format = match (component, count) {
+                            (7, _) => DXGI_FORMAT_R32G32_UINT,
+                            (4, 1) => DXGI_FORMAT_R32_SINT,
+                            (4, 2) => DXGI_FORMAT_R32G32_SINT,
+                            (4, _) => DXGI_FORMAT_R32G32B32A32_SINT,
+                            (5, 1) => DXGI_FORMAT_R32_UINT,
+                            (5, 2) => DXGI_FORMAT_R32G32_UINT,
+                            (5, _) => DXGI_FORMAT_R32G32B32A32_UINT,
+                            (_, 1) => DXGI_FORMAT_R32_FLOAT,
+                            (_, 2) => DXGI_FORMAT_R32G32_FLOAT,
+                            _ => DXGI_FORMAT_R32G32B32A32_FLOAT,
+                        };
+                        let at = self.cpu_physical(slot);
+                        if uav {
+                            let mut desc = if kind == 10 {
+                                D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                        Buffer: D3D12_BUFFER_UAV { NumElements: 1, ..Default::default() },
+                                    },
+                                    ..Default::default()
+                                }
+                            } else {
+                                null_uav_desc(Some(match kind {
+                                    1 => D3D12_UAV_DIMENSION_TEXTURE1D,
+                                    2 => D3D12_UAV_DIMENSION_TEXTURE2D,
+                                    4 => D3D12_UAV_DIMENSION_TEXTURE3D,
+                                    6 => D3D12_UAV_DIMENSION_TEXTURE1DARRAY,
+                                    7 => D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                                    _ => unreachable!(),
+                                }.0 as u32))
+                            };
+                            desc.Format = format;
+                            unsafe { device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at) };
+                        } else if kind == 10 {
+                            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: format,
+                                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Buffer: D3D12_BUFFER_SRV { NumElements: 1, ..Default::default() },
+                                },
+                            };
+                            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+                        } else {
+                            let dimension = match kind {
+                                1 => 2, 2 => 4, 3 => 6, 4 => 8, 5 => 9,
+                                6 => 3, 7 => 5, 8 => 7, 9 => 10,
+                                _ => unreachable!(),
+                            };
+                            typed_null_texture(dimension, format, at);
+                        }
+                    }
+                }
+            }
+            for stride in (4..=2048).step_by(4) {
+                let slot = abi::null_slot((12 | if uav { 0x1000 } else { 0 }, stride)).expect("structured null");
+                let at = self.cpu_physical(slot);
+                if uav {
+                    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV { NumElements: 1, StructureByteStride: stride, ..Default::default() },
+                        },
+                    };
+                    unsafe { device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at) };
+                } else {
+                    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV { NumElements: 1, StructureByteStride: stride, ..Default::default() },
+                        },
+                    };
+                    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+                }
+            }
+        }
+        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        unsafe { device.CreateConstantBufferView(Some(&cbv), self.cpu_physical(abi::NULL_BASE + abi::CBV_INDEX)) };
+        tracing::info!(first = abi::NULL_BASE, reserved = abi::RESERVED, "I10G typed null catalog initialized");
+    }
+
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
@@ -5755,18 +5852,22 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     if !TEXTURES.contains(&words[1]) {
         return null_view(at);
     }
+    typed_null_texture(words[1], DXGI_FORMAT_R8G8B8A8_UNORM, at);
+}
+
+fn typed_null_texture(dimension: u32, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     // One mip, one slice or cube, plane 0: fields a null view still checks.
     let mut w = [0u32; 10];
-    w[1] = words[1];
-    match words[1] {
+    w[1] = dimension;
+    match dimension {
         6 => {}
         7 => w[5] = 1,
         3 | 5 | 10 => (w[5], w[7]) = (1, 1),
         _ => w[5] = 1,
     }
     let mut desc = srv_desc(&w);
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Format = format;
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
