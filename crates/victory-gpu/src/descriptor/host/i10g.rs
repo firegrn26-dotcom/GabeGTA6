@@ -345,4 +345,41 @@ mod tests {
         drop(new);
         assert_eq!(remap.stage(9), Some(b));
     }
+    #[test]
+    #[ignore = "run alone on Windows WARP with V2 enabled"]
+    fn i10g_real_heap_catalog_and_cow_publication_on_warp() {
+        let host = crate::host::host().expect("WARP");
+        let heap = super::super::HostHeap::new(false, 1_245_184).expect("versioned heap");
+        let remap = heap.i84_remap.as_ref().and_then(|r| r.v2.as_ref()).expect("V2");
+        let index = 1_200_000;
+        let (a, _) = host.upload_buffer(256).expect("first resource");
+        let (b, _) = host.upload_buffer(256).expect("second resource");
+        let write = |resource: &ID3D12Resource| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { NumElements: 64, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+                },
+            };
+            unsafe { host.device.CreateShaderResourceView(Some(resource), Some(&desc), heap.at(index)) };
+            heap.put(index);
+            heap.keep(index, Some(resource.clone()));
+        };
+        write(&a);
+        let old = remap.state.lock().unwrap().root.clone();
+        let physical_a = old.words(index)[0];
+        assert!((1..abi::NULL_BASE).contains(&physical_a));
+        write(&b);
+        let new = remap.state.lock().unwrap().root.clone();
+        let physical_b = new.words(index)[0];
+        assert!((1..abi::NULL_BASE).contains(&physical_b));
+        assert_ne!(physical_a, physical_b);
+        heap.make_null(index);
+        assert_eq!(remap.existing(index), None);
+        assert_eq!(old.words(index)[0], physical_a);
+        assert_eq!(new.words(index)[0], physical_b);
+    }
+
 }
