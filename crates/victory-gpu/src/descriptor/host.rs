@@ -142,6 +142,7 @@ impl I84Remap {
     }
 
     fn title_slot(&self, index: u32) -> u32 {
+        let _i97_gate = crate::host::i97_descriptor_gate();
         use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
         if index > 0 && index < self.identity_until {
             return index;
@@ -204,6 +205,7 @@ impl I84Remap {
     /// Publish only after Create*View / CopyDescriptorsSimple has completed.
     /// The caller holds the title-slot mirror lock for descriptor writes.
     fn descriptor_written(&self, index: u32) {
+        let _i97_gate = crate::host::i97_descriptor_gate();
         if !self.publish_after_write { return; }
         if let Some(physical) = self.existing(index) {
             self.store(index, physical);
@@ -266,6 +268,7 @@ impl I84Remap {
     /// Called under the same `Made` lock as the descriptor write, *before*
     /// choosing a physical slot or writing the descriptor.
     fn rewritten(&self, index: u32) {
+        let _i97_gate = crate::host::i97_descriptor_gate();
         if !self.recycle_cleared || (index > 0 && index < self.identity_until) {
             return;
         }
@@ -279,6 +282,7 @@ impl I84Remap {
     /// view. The host GPU fence, not the CPU's descriptor write, decides
     /// when `reclaim` may actually return the physical slot.
     fn cleared(&self, index: u32) -> Option<(u32, u32)> {
+        let _i97_gate = crate::host::i97_descriptor_gate();
         use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
         if !self.recycle_cleared || (index > 0 && index < self.identity_until) {
             return None;
@@ -302,6 +306,7 @@ impl I84Remap {
     /// Only called once the host's delayed GPU-retirement queue drops an
     /// object. A new title view invalidates its generation before writing.
     fn reclaim(&self, index: u32, physical: u32, version: u32) -> bool {
+        let _i97_gate = crate::host::i97_descriptor_gate();
         use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
         const BUSY: u32 = u32::MAX;
         let (Some(assigned), Some(known), Some(pending)) = (
@@ -3207,8 +3212,10 @@ impl HostHeap {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
+            // I9.7 prevents these metadata writes from overlapping GPU
+            // execution. They remain a separate transaction from making a view.
+            let _i97_gate = crate::host::i97_descriptor_gate();
+            // SAFETY: inside the mapping.
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
             write_view_address(*data, index, view);
         }
@@ -3307,6 +3314,7 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let _i97_gate = crate::host::i97_descriptor_gate();
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3354,7 +3362,12 @@ impl HostHeap {
 
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
+        (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| {
+            if crate::host::i97_descriptor_gate_on() {
+                crate::host::fail(format_args!("I9.7 requires CPU staging for raw twins"));
+            }
+            self.cpu(self.raw + index)
+        }))
     }
 
     /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
@@ -3659,12 +3672,18 @@ impl HostHeap {
     /// a slot of this thread's in a heap the card does not see
     /// ([`staged`]), or the slot itself.
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
+        staged(self.sampler, 0).unwrap_or_else(|| {
+            if crate::host::i97_descriptor_gate_on() {
+                crate::host::fail(format_args!("I9.7 requires CPU staging; refusing an unprotected in-place view write"));
+            }
+            self.cpu(index)
+        })
     }
 
     /// The descriptor this thread made last ([`HostHeap::at`]) goes to slot
     /// `index`.
     fn put(&self, index: u32) {
+        let _i97_gate = crate::host::i97_descriptor_gate();
         self.copy_to(index, 0);
         self.publish_title_slot(index);
     }
@@ -3681,6 +3700,7 @@ impl HostHeap {
 
     /// The raw twin this thread made last goes to that of slot `index`.
     fn put_twin(&self, index: u32) {
+        let _i97_gate = crate::host::i97_descriptor_gate();
         if self.twin(index).is_some() {
             self.copy_to(self.raw + index, 1);
         }
@@ -6223,7 +6243,34 @@ void main() { result.Store(0, value); }
                 }
             }
         };
-        dispatch(1);
+        if crate::host::i97_descriptor_gate_on() {
+            // The real CPU mirror writer must wait behind the same guard
+            // that protects the GPU dispatch. Readback A before publication
+            // of B also checks that the guard did not merely delay bookkeeping.
+            std::thread::scope(|scope| {
+                let gpu = crate::host::i97_gpu_gate().expect("I9.7 gate");
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let heap_ref = &heap;
+                let b_view_ref = &b_view;
+                let writer = scope.spawn(move || {
+                    started_tx.send(()).unwrap();
+                    let ok = heap_ref.mirror(0, handle_b, true).as_ref() == Some(b_view_ref);
+                    done_tx.send(ok).unwrap();
+                });
+                started_rx.recv().unwrap();
+                let blocked = matches!(done_rx.recv_timeout(std::time::Duration::from_millis(100)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+                dispatch(1);
+                drop(gpu);
+                let finished = done_rx.recv_timeout(std::time::Duration::from_secs(10));
+                writer.join().unwrap();
+                assert!(blocked, "descriptor writer ran during the GPU gate");
+                assert_eq!(finished.unwrap(), true);
+            });
+        } else {
+            dispatch(1);
+        }
 
         // Race the real mirror path (including quick-hit, the slot lock,
         // descriptor creation, and kept-resource replacement) repeatedly.
@@ -6301,6 +6348,14 @@ void main() { result.Store(0, value); }
         for address in [a, b] {
             assert!(remove_test_window(address as u64, 256), "remove synthetic title window");
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run separately on WARP with the I9.7 fence gate"]
+    fn i97_concurrent_mirror_waits_for_gpu_gate_on_warp() {
+        assert!(crate::host::i97_descriptor_gate_on());
+        concurrent_mirror_same_slot_rebinds_after_fence_on_warp();
     }
 
     /// Every host sampler heap backs all 2,048 hardware descriptors and
