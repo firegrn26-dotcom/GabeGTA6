@@ -1778,7 +1778,7 @@ pub(crate) fn near_heaps(va: u64) -> String {
 
 /// The host's limit for shader-visible view heaps on resource binding
 /// tiers 1 and 2; tier 3 hardware may take more.
-const PORTABLE_VIEWS: u32 = 1_000_000;
+const PORTABLE_VIEWS: u32 = victory_shader::emit::VIEW_REMAP_HEAP_COUNT;
 
 /// The size of every host view heap on a host that takes more than
 /// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
@@ -2051,7 +2051,7 @@ impl HostHeap {
             .flatten();
         let queued = std::sync::Arc::new(Queued::new(if sampler { 0 } else { count }));
         let i84_remap = remapped.then(|| {
-            const OWN: u32 = 3; // slot map, spill and null descriptors
+            const OWN: u32 = victory_shader::emit::VIEW_REMAP_RESERVED;
             let dynamic_at = size - extra - OWN + 1;
             // The PowerShell launcher intentionally strips inherited VICTORY_*
             // variables unless explicitly passed via -More. This independent
@@ -2206,6 +2206,13 @@ impl HostHeap {
             unsafe {
                 host.device.CreateShaderResourceView(buffer, Some(&map_view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.cpu });
             }
+            null_buffer_view(h.cpu_physical(victory_shader::emit::VIEW_REMAP_RAW_SRV_NULL));
+            null_raw_uav(h.cpu_physical(victory_shader::emit::VIEW_REMAP_RAW_UAV_NULL));
+            tracing::info!(
+                raw_srv = victory_shader::emit::VIEW_REMAP_RAW_SRV_NULL,
+                raw_uav = victory_shader::emit::VIEW_REMAP_RAW_UAV_NULL,
+                "I9.6 typed raw remap nulls initialized"
+            );
             tracing::info!(pool = remap.pool, null = remap.null, "I8.4 shader-visible descriptor remap initialized");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
@@ -5676,6 +5683,29 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+/// Permanent raw UAV fallback for unmapped raw buffer indices. A texture
+/// SRV or a typed buffer UAV is not a valid ByteAddressBuffer UAV.
+fn null_raw_uav(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: 1,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: reserved permanent slot and a valid null raw UAV description.
+    unsafe {
+        host.device.CreateUnorderedAccessView(
+            None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at
+        );
+    }
+}
+
 /// A view that reads zeros, for slots whose view the host cannot make.
 /// shortcut: slots with no view at all (kind unknown) get this null 2D
 /// view; null buffer views there did not stop the world's low-address
@@ -6014,7 +6044,7 @@ mod tests {
             if compact {
                 assert_eq!(host.physical_slot(DYNAMIC - 1), DYNAMIC - 1);
                 assert!((map.static_at..map.dynamic_at).contains(&host.physical_slot(499_999)));
-                assert_eq!(map.pool, 475_710);
+                assert_eq!(map.pool, 475_708);
             } else {
                 assert_eq!(host.physical_slot(499_999), 499_999);
             }
@@ -6055,6 +6085,8 @@ mod tests {
         }
         assert_eq!(host.physical_slot(host.count()), map.dynamic_at);
         assert_eq!(host.physical_slot(host.count() + DYNAMIC - 1), map.dynamic_at + DYNAMIC - 1);
+        assert_eq!(map.dynamic_at + DYNAMIC, victory_shader::emit::VIEW_REMAP_RAW_UAV_NULL);
+        assert_eq!(map.null, victory_shader::emit::VIEW_REMAP_NULL);
     }
 
     /// CP-02I I2e-b2: unlike the separate-slot recording test, two CPU
