@@ -1934,6 +1934,7 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
         static CAPPED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         return *CAPPED.get_or_init(|| {
             let asked = std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok());
+            let asked = if std::env::var("GABEGTA6_I10G_DIRECT_DYNAMIC").as_deref() == Ok("1") { Some(i10g::config().dynamic) } else { asked };
             let slots = asked.unwrap_or(DYNAMIC).clamp(DYNAMIC, null / 2);
             if slots != DYNAMIC {
                 tracing::warn!(slots, title_in_place = null - slots, "LOCAL dynamic descriptor slots on a capped view heap");
