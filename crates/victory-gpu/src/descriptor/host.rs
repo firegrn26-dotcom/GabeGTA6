@@ -4368,6 +4368,16 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// Refuse malformed descriptor arithmetic before the shadow lookup, not
+/// only after the driver-facing view has been constructed.
+fn checked_view_range(base: u64, first: u64, count: u32, unit: u64) -> Option<(u64, u64)> {
+    if unit == 0 || count == 0 { return None; }
+    let start = base.checked_add(first.checked_mul(unit)?)?;
+    let bytes = u64::from(count).checked_mul(unit)?;
+    start.checked_add(bytes)?;
+    Some((start, bytes))
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -4394,10 +4404,7 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { desc.Anonymous.Buffer };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The address a shader finds in a descriptor of title memory: where a
@@ -4501,10 +4508,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     } else {
         crate::resource::element(desc.Format.0 as u32)?.0
     };
-    Some((
-        base + buffer.FirstElement * element,
-        u64::from(buffer.NumElements) * element,
-    ))
+    checked_view_range(base, buffer.FirstElement, buffer.NumElements, element)
 }
 
 /// The host resource a slot made by [`make`] views, if any.
@@ -4655,9 +4659,8 @@ fn buffer_srv(
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let (start, bytes) = checked_view_range(address, own.FirstElement, own.NumElements, unit)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let bytes = u64::from(own.NumElements) * unit;
     let home = view_home(shadow.clone(), start, bytes, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
@@ -4775,9 +4778,8 @@ fn buffer_uav(
     };
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let (start, bytes) = checked_view_range(address, own.FirstElement, own.NumElements, unit)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let bytes = u64::from(own.NumElements) * unit;
     let home = view_home(shadow.clone(), start, bytes, kind);
     let mut address = address;
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
@@ -6227,6 +6229,16 @@ mod tests {
         let dynamic_at = PORTABLE_VIEWS - DYNAMIC - 2;
         assert_eq!(dynamic_at - i90_identity_floor(true, false), 237_854);
         assert_eq!(dynamic_at - i90_identity_floor(true, true), 475_710);
+    }
+
+    #[test]
+    fn i10g_checked_buffer_ranges_refuse_overflow_and_empty_views() {
+        assert_eq!(checked_view_range(100, 4, 8, 4), Some((116, 32)));
+        assert_eq!(checked_view_range(u64::MAX - 3, 1, 1, 4), None);
+        assert_eq!(checked_view_range(0, u64::MAX, 1, 4), None);
+        assert_eq!(checked_view_range(u64::MAX - 3, 0, 1, 4), None);
+        assert_eq!(checked_view_range(100, 0, 0, 4), None);
+        assert_eq!(checked_view_range(100, 0, 1, 0), None);
     }
 
     #[test]
