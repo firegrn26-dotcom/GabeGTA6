@@ -2585,6 +2585,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Immutable I10G directory versions pinned until this recording resets.
+    remap_snapshots: std::collections::HashMap<u64, std::sync::Arc<dyn Send + Sync>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7845,6 +7847,10 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    pub(crate) fn keep_remap_snapshot(&self, gpu: u64, root: std::sync::Arc<impl Send + Sync + 'static>) {
+        self.deferred().remap_snapshots.entry(gpu).or_insert(root);
     }
 
     /// Whether this is the first time since the reset that the list asks
