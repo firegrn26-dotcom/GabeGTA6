@@ -564,6 +564,8 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        // A re-submitted list must retain its dynamic descriptors too.
+        if victory_shader::emit::views_versioned() { return; }
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1806,7 +1808,9 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let fresh_special = victory_shader::emit::views_versioned()
+                && (stage.shader.ambient.is_some() || stage.shader.probe.is_some());
+            let made = self.tables(list, &t.tables, compute, fresh_special);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1906,6 +1910,7 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
+                            None if victory_shader::emit::views_versioned() => return false,
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -2221,7 +2226,7 @@ impl State {
         const ONCE: usize = usize::MAX - 0x5e;
         let per_heap = sweep_per_heap();
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
-            return Some(gpu);
+            return host.binding_strides_gpu(list);
         }
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
@@ -2236,11 +2241,11 @@ impl State {
         let frame = crate::frame::current();
         let last = if per_heap { &host.buffer_frame } else { &FRAME };
         if last.swap(frame, Ordering::Relaxed) == frame {
-            return Some(gpu);
+            return host.binding_strides_gpu(list);
         }
         let started = std::time::Instant::now();
         let mut stage = crate::timeline::span("the heap pass: begun, or done here");
-        if crate::host::aside::on() {
+        if crate::host::aside::on() && !victory_shader::emit::views_versioned() {
             let at = std::ptr::from_ref(heap) as usize;
             list.refreshes_coming(move || {
                 crate::descriptor::with_heap(at, |heap| {
@@ -2267,7 +2272,7 @@ impl State {
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        Some(gpu)
+        host.binding_strides_gpu(list)
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -3208,6 +3213,7 @@ impl State {
         };
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
             Some(m) => m.1,
+            None if victory_shader::emit::views_versioned() => return None,
             None => self.user_value(compute, slot, RootType::Table, 0),
         };
         let host = crate::resource::host_resource(resource as This)?;
@@ -3232,6 +3238,7 @@ impl State {
         })?;
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
             Some(m) => m.1,
+            None if victory_shader::emit::views_versioned() => return None,
             None => self.user_value(compute, slot, RootType::Table, 0),
         };
         Some(heap.gpu_handle((start + offset * 4) / 32))
@@ -4292,12 +4299,13 @@ impl State {
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
+        force_fresh: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
+            let needs_snapshot = force_fresh || group.has_cbv
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
