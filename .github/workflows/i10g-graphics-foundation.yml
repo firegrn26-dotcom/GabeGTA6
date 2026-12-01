@@ -34,7 +34,7 @@ jobs:
           i10g_versioned_raw_nulls_execute_on_warp
           -- --ignored --nocapture --test-threads=1
       - name: GPU tests including I9.4 fresh null map and retirement
-        run: cargo test --locked -p victory-gpu --lib
+        run: cargo test --locked -p victory-gpu --lib -- --test-threads=1
       - name: I9.8 exact pair and ordinary indirect DRAW selection
         run: >-
           cargo test --locked -p victory-gpu --lib --features diagnostics
@@ -97,6 +97,17 @@ jobs:
         run: >-
           cargo test --locked -p victory-gpu --lib --features diagnostics
           i10g_immutable_pages_and_physical_versions_on_warp
+          -- --ignored --nocapture --test-threads=1
+      - name: WARP I10G real versioned heap and typed null catalog
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_D3D12_DEBUG: '1'
+          VICTORY_I84_VIEW_REMAP: '1'
+          VICTORY_I84_VIEW_REMAP_FORCE: '1'
+          GABEGTA6_I10G_MODE: 'v2'
+        run: >-
+          cargo test --locked -p victory-gpu --lib --features diagnostics
+          i10g_real_heap_catalog_and_cow_publication_on_warp
           -- --ignored --nocapture --test-threads=1
       - name: Clippy shaders
         run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
