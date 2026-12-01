@@ -48,6 +48,24 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 /// buffer; the raw SRV at host descriptor slot zero points at this region.
 pub const VIEW_REMAP_BYTES: u32 = SLOT_STRIDES_BYTES;
 pub const VIEW_REMAP_SLOT: u32 = 0;
+/// I9.6: physical descriptor heap layout shared with the host allocator.
+/// The final slot is the generic null-map sentinel, the preceding slot is
+/// write-only spill; the two before those are permanently typed raw nulls.
+pub const VIEW_REMAP_HEAP_COUNT: u32 = 1_000_000;
+pub const VIEW_REMAP_NULL: u32 = VIEW_REMAP_HEAP_COUNT - 1;
+pub const VIEW_REMAP_RAW_SRV_NULL: u32 = VIEW_REMAP_NULL - 2;
+pub const VIEW_REMAP_RAW_UAV_NULL: u32 = VIEW_REMAP_NULL - 3;
+pub const VIEW_REMAP_RESERVED: u32 = 5; // map at zero and four at the end
+
+/// Only raw buffer fallback is corrected in I9.6. A mapped live descriptor
+/// stays unchanged; the allocator excludes all four tail slots.
+fn remap_raw_null(props: u32) -> Option<u32> {
+    (props & 0xff == 11).then_some(if props & 0x1000 != 0 {
+        VIEW_REMAP_RAW_UAV_NULL
+    } else {
+        VIEW_REMAP_RAW_SRV_NULL
+    })
+}
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -549,7 +567,19 @@ impl Shader {
             let i32t = self.t.i32;
             let bounded_index = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
             self.m.tag(bounded_index, super::bitcode::Tag::Clamp);
-            self.remapped_host_slot(block, bounded_index)
+            let physical = self.remapped_host_slot(block, bounded_index);
+            if let Some(null) = remap_raw_null(props.0) {
+                let null = self.m.i32(null);
+                let i32t = self.t.i32;
+                // All real physical slots precede the reserved typed nulls.
+                // Unmapped entries name VIEW_REMAP_NULL, so UMin picks the
+                // correct descriptor kind without touching a live mapping.
+                let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[physical, null]);
+                self.m.tag(v, super::bitcode::Tag::Clamp);
+                v
+            } else {
+                physical
+            }
         } else if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
@@ -1089,5 +1119,24 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod i96_tests {
+    use super::*;
+    #[test]
+    fn typed_raw_nulls_preserve_allocatable_slots() {
+        assert_eq!(remap_raw_null(11), Some(VIEW_REMAP_RAW_SRV_NULL));
+        assert_eq!(remap_raw_null(0x100b), Some(VIEW_REMAP_RAW_UAV_NULL));
+        assert_eq!(remap_raw_null(0x500b), Some(VIEW_REMAP_RAW_UAV_NULL));
+        assert_eq!(remap_raw_null(2), None);
+        assert_eq!(remap_raw_null(0x1002), None);
+        let last_live = VIEW_REMAP_HEAP_COUNT - VIEW_REMAP_RESERVED;
+        for props in [11, 0x100b] {
+            let null = remap_raw_null(props).unwrap();
+            assert_eq!(last_live.min(null), last_live);
+            assert_eq!(VIEW_REMAP_NULL.min(null), null);
+        }
     }
 }
