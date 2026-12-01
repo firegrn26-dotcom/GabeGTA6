@@ -110,6 +110,9 @@ struct I84Remap {
     versions: Vec<std::sync::atomic::AtomicU32>,
     pending: Vec<std::sync::atomic::AtomicBool>,
     recycle_cleared: bool,
+    /// I9.3: do not expose a newly allocated physical slot to GPU shaders
+    /// until its D3D12 descriptor has actually been made or copied.
+    publish_after_write: bool,
     cleared: std::sync::atomic::AtomicU64,
     reclaimed: std::sync::atomic::AtomicU64,
     reused: std::sync::atomic::AtomicU64,
@@ -181,9 +184,23 @@ impl I84Remap {
             }
             self.static_at + next
         };
-        self.store(index, physical);
+        // I9.3: a freshly allocated slot may still contain an old descriptor
+        // (or a heap-initialized null). Keep the shader map pointed at the
+        // permanent null until the descriptor write finishes on the CPU.
+        if !self.publish_after_write {
+            self.store(index, physical);
+        }
         assigned.store(physical + 1, Release);
         physical
+    }
+
+    /// Publish only after Create*View / CopyDescriptorsSimple has completed.
+    /// The caller holds the title-slot mirror lock for descriptor writes.
+    fn descriptor_written(&self, index: u32) {
+        if !self.publish_after_write { return; }
+        if let Some(physical) = self.existing(index) {
+            self.store(index, physical);
+        }
     }
 
     fn existing(&self, index: u32) -> Option<u32> {
@@ -2012,6 +2029,8 @@ impl HostHeap {
             }).expect("I8.4 remapping requires a live upload-buffer slot map");
             let recycle_cleared = std::env::var("GABEGTA6_I88_RECYCLE_CLEARED_SLOTS")
                 .is_ok_and(|value| value.trim() == "1");
+            let publish_after_write = std::env::var("GABEGTA6_I93_DEFER_VIEW_MAP_PUBLISH")
+                .is_ok_and(|value| value.trim() == "1");
             let remap = std::sync::Arc::new(I84Remap {
                 assigned: (0..count).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
                 next: std::sync::atomic::AtomicU32::new(0),
@@ -2021,6 +2040,7 @@ impl HostHeap {
                 pending: (0..if recycle_cleared { count } else { 0 })
                     .map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
                 recycle_cleared,
+                publish_after_write,
                 cleared: std::sync::atomic::AtomicU64::new(0),
                 reclaimed: std::sync::atomic::AtomicU64::new(0),
                 reused: std::sync::atomic::AtomicU64::new(0),
@@ -2052,6 +2072,9 @@ impl HostHeap {
             }
             if recycle_cleared {
                 tracing::warn!("I8.8 fence-lagged physical slot recycling ON; a rewrite cancels a queued release");
+            }
+            if publish_after_write {
+                tracing::warn!("I9.3 physical descriptor publication deferred until D3D12 descriptor write completes");
             }
             if identity_low && compact_identity {
                 tracing::warn!(identity_until, pool, dynamic = extra,
@@ -3241,6 +3264,7 @@ impl HostHeap {
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        self.publish_title_slot(to);
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -3560,6 +3584,17 @@ impl HostHeap {
     /// `index`.
     fn put(&self, index: u32) {
         self.copy_to(index, 0);
+        self.publish_title_slot(index);
+    }
+
+    /// I9.3: make the GPU index map visible only after a host descriptor
+    /// has been written, never at the earlier point of slot allocation.
+    fn publish_title_slot(&self, index: u32) {
+        if index < self.count {
+            if let Some(remap) = &self.i84_remap {
+                remap.descriptor_written(index);
+            }
+        }
     }
 
     /// The raw twin this thread made last goes to that of slot `index`.
@@ -5571,6 +5606,7 @@ mod tests {
             versions: Vec::new(),
             pending: Vec::new(),
             recycle_cleared: false,
+            publish_after_write: false,
             cleared: std::sync::atomic::AtomicU64::new(0),
             reclaimed: std::sync::atomic::AtomicU64::new(0),
             reused: std::sync::atomic::AtomicU64::new(0),
@@ -5603,6 +5639,46 @@ mod tests {
     }
 
     #[test]
+    fn i93_uninitialized_sparse_slot_is_hidden_until_descriptor_written() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire};
+        let null = 63;
+        let map: Vec<_> = (0..64).map(|_| AtomicU32::new(null)).collect();
+        let remap = I84Remap {
+            assigned: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            next: AtomicU32::new(0),
+            recycled: Mutex::new(Vec::new()),
+            versions: (0..16).map(|_| AtomicU32::new(0)).collect(),
+            pending: (0..16).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            recycle_cleared: true,
+            publish_after_write: true,
+            cleared: AtomicU64::new(0),
+            reclaimed: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            pool: 2,
+            static_at: 4,
+            identity_until: 4,
+            dynamic_at: 6,
+            spill: 62,
+            null,
+            map: map.as_ptr() as usize,
+        };
+        let physical = remap.title_slot(4);
+        assert_eq!(physical, 4);
+        assert_eq!(remap.existing(4), Some(4), "CPU may address the reserved slot");
+        assert_eq!(map[4].load(Acquire), null, "GPU sees null before descriptor creation");
+        remap.descriptor_written(4);
+        assert_eq!(map[4].load(Acquire), physical, "publish after CopyDescriptorsSimple");
+
+        let (old, version) = remap.cleared(4).expect("retire the original slot");
+        assert!(remap.reclaim(4, old, version));
+        assert_eq!(map[4].load(Acquire), null);
+        assert_eq!(remap.title_slot(5), old, "reuse only after retirement");
+        assert_eq!(map[5].load(Acquire), null, "recycled descriptor is not published prematurely");
+        remap.descriptor_written(5);
+        assert_eq!(map[5].load(Acquire), old);
+    }
+
+    #[test]
     fn i86_preserves_pascal_low_slots_and_allocates_only_high_slots() {
         use std::sync::atomic::{AtomicU32, Ordering::Acquire};
         let null = 15;
@@ -5614,6 +5690,7 @@ mod tests {
             versions: Vec::new(),
             pending: Vec::new(),
             recycle_cleared: false,
+            publish_after_write: false,
             cleared: std::sync::atomic::AtomicU64::new(0),
             reclaimed: std::sync::atomic::AtomicU64::new(0),
             reused: std::sync::atomic::AtomicU64::new(0),
@@ -5656,6 +5733,7 @@ mod tests {
             versions: (0..16).map(|_| AtomicU32::new(0)).collect(),
             pending: (0..16).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             recycle_cleared: true,
+            publish_after_write: false,
             cleared: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
             reused: AtomicU64::new(0),
@@ -5696,6 +5774,7 @@ mod tests {
             versions: (0..16).map(|_| AtomicU32::new(0)).collect(),
             pending: (0..16).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             recycle_cleared: true,
+            publish_after_write: false,
             cleared: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
             reused: AtomicU64::new(0),
@@ -5730,6 +5809,7 @@ mod tests {
             versions: (0..16).map(|_| AtomicU32::new(0)).collect(),
             pending: (0..16).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             recycle_cleared: true,
+            publish_after_write: false,
             cleared: AtomicU64::new(0),
             reclaimed: AtomicU64::new(0),
             reused: AtomicU64::new(0),
@@ -5793,6 +5873,20 @@ mod tests {
         let a = host.physical_slot(1_200_000);
         let b = host.physical_slot(1_244_000);
         assert_ne!(a, b);
+        if map.publish_after_write {
+            // Allocation alone must not expose stale bytes. The real host
+            // write path then installs a D3D12 null descriptor and publishes.
+            let entries = map.map as *const std::sync::atomic::AtomicU32;
+            unsafe {
+                assert_eq!((*entries.add(1_200_000)).load(Acquire), map.null);
+                assert_eq!((*entries.add(1_244_000)).load(Acquire), map.null);
+            }
+            if identity_low && compact {
+                host.make_null(499_999);
+            }
+            host.make_null(1_200_000);
+            host.make_null(1_244_000);
+        }
         assert!((map.static_at..map.dynamic_at).contains(&a));
         assert!((map.static_at..map.dynamic_at).contains(&b));
         // SAFETY: mapped upload memory remains live in `host.strides`.
