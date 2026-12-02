@@ -91,6 +91,20 @@ impl TablePlan {
     }
 }
 
+/// Process-wide, opt-in direct-heap recovery, independent of global Remap.
+pub(crate) fn i14_recovery() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("GABEGTA6_I14_RECOVERY").as_deref() == Ok("1");
+        if on { tracing::info!("I14 direct recovery enabled"); }
+        on
+    })
+}
+
+fn i14_owned_tables() -> bool {
+    victory_shader::emit::views_versioned() || i14_recovery()
+}
+
 fn i13_indexed_offset(index: &RootIndexedView, constant: u32) -> u32 {
     // Match the translator's 32-bit wrapping address arithmetic.
     index.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(index.shift))) / 32
@@ -582,7 +596,7 @@ struct DynamicHold {
 }
 impl DynamicHold {
     fn new(heap: &crate::descriptor::Heap, first: u32, n: u32) -> Self {
-        let owner = if victory_shader::emit::views_versioned() {
+        let owner = if i14_owned_tables() {
             Some(heap.host_arc().expect("allocated dynamic slot has a host heap"))
         } else { None };
         Self { title: std::ptr::from_ref(heap) as usize, owner, first, n }
@@ -608,7 +622,18 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         // A re-submitted list must retain its dynamic descriptors too.
+        if i14_owned_tables() { return; }
+        self.release_completed_tables();
+    }
+
+    /// A detached direct recording cannot be resubmitted once landed.
+    /// Release its slots before the delayed host-list recycle.
+    pub(crate) fn detached_tables_done(&mut self) {
         if victory_shader::emit::views_versioned() { return; }
+        self.release_completed_tables();
+    }
+
+    fn release_completed_tables(&mut self) {
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1857,7 +1882,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let fresh_special = victory_shader::emit::views_versioned()
+            let fresh_special = i14_owned_tables()
                 && (stage.shader.ambient.is_some() || stage.shader.probe.is_some());
             let made = self.tables(list, &t.tables, compute, fresh_special);
             STORES.set(true);
@@ -2176,7 +2201,7 @@ impl State {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let heap_key = if victory_shader::emit::views_versioned() { host.generation() } else { std::ptr::from_ref(heap) as usize };
+        let heap_key = if i14_owned_tables() { host.generation() } else { std::ptr::from_ref(heap) as usize };
         let key = (heap_key, address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
@@ -2245,7 +2270,7 @@ impl State {
         };
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
-        let heap_key = if victory_shader::emit::views_versioned() { host.generation() } else { std::ptr::from_ref(heap) as usize };
+        let heap_key = if i14_owned_tables() { host.generation() } else { std::ptr::from_ref(heap) as usize };
         let key = (heap_key, address.unwrap_or(0) | u64::from(biased) << 63);
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
@@ -3309,7 +3334,7 @@ impl State {
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
         })?;
-        if victory_shader::emit::views_versioned() {
+        if i14_owned_tables() {
             let start = self.ambient_tables.iter().find(|m| m.0 == slot)?.1;
             let index = start.checked_add(offset.checked_mul(4)?)? / 32;
             let resource = heap.dynamic_resource(index)?;
@@ -3327,7 +3352,7 @@ impl State {
         };
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
             Some(m) => m.1,
-            None if victory_shader::emit::views_versioned() => return None,
+            None if i14_owned_tables() => return None,
             None => self.user_value(compute, slot, RootType::Table, 0),
         };
         let host = crate::resource::host_resource(resource as This)?;
@@ -3352,11 +3377,11 @@ impl State {
         })?;
         let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
             Some(m) => m.1,
-            None if victory_shader::emit::views_versioned() => return None,
+            None if i14_owned_tables() => return None,
             None => self.user_value(compute, slot, RootType::Table, 0),
         };
         let index = start.checked_add(offset.checked_mul(4)?)? / 32;
-        if victory_shader::emit::views_versioned() {
+        if i14_owned_tables() {
             let resource = heap.dynamic_resource(index)?;
             let desc = unsafe { resource.GetDesc() };
             let wanted = if kind == ResourceType::Uav { D3D12_RESOURCE_DIMENSION_BUFFER } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D };
@@ -4397,7 +4422,7 @@ impl State {
         for offset in selected {
             if group.entry(offset).is_some() { continue; }
             let Some(handle) = table.checked_add(u64::from(offset) * 32) else { continue };
-            let Some(index) = heap.index(handle) else { continue };
+            let Some(index) = heap.index(handle).filter(|&i| i < host.count()) else { continue };
             if let Some(view) = host.mirror(index, handle, true)
                 && let Some(kind) = view_kind(&view)
             {
@@ -4467,7 +4492,7 @@ impl State {
                             // at the I7.8 physical in-place boundary.
                             .is_some_and(|host| {
                                 let floor = host.fresh_from();
-                                let indexed_max = (floor < host.count()).then(|| {
+                                let indexed_max = (i14_recovery() || floor < host.count()).then(|| {
                                     group
                                         .indexed
                                         .iter()
@@ -4497,7 +4522,7 @@ impl State {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
-        if victory_shader::emit::views_versioned() {
+        if i14_owned_tables() {
             for group in &plan.groups {
                 if !selected_slot(&fresh, group.slot) && !group.indexed.is_empty() {
                     self.indexed_table_entries(list, group, compute);
@@ -4545,8 +4570,8 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
-                if victory_shader::emit::views_versioned() {
-                    // A V2 table marked for a snapshot cannot silently
+                if i14_owned_tables() {
+                    // A table marked for a snapshot cannot silently
                     // fall back to an unprepared title table.
                     made.push((slot, u32::MAX));
                 }
@@ -4560,7 +4585,7 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                (if victory_shader::emit::views_versioned() { host.generation() } else { 0 }, table, n, h.0)
+                (if i14_owned_tables() { host.generation() } else { 0 }, table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -5188,7 +5213,7 @@ impl State {
             },
             None => None,
         };
-        if victory_shader::emit::views_versioned()
+        if i14_owned_tables()
             && (!crate::indirect::i13_buffer_span(&args.buffer, args.offset(arguments), len)
                 || counter.as_ref().is_some_and(|(s, at)| !crate::indirect::i13_buffer_span(&s.buffer, s.offset(*at), 4)))
         {
@@ -5300,7 +5325,7 @@ impl State {
             }
         };
         // A batched single record is packed at its minimum stride.
-        if victory_shader::emit::views_versioned() {
+        if i14_owned_tables() {
             let bytes = u64::from(stride) * u64::from(max.saturating_sub(1))
                 + u64::from(match kind { DRAW => 16u32, INDEXED => 20, _ => 12 });
             if !crate::indirect::i13_buffer_span(&bounded, at, bytes) {
@@ -5690,7 +5715,7 @@ impl RecordHash {
 }
 
 fn readable_dynamic(list: &HostList, host: &crate::descriptor::host::HostHeap, index: u32, kind: ResourceType, view: &View) {
-    if !victory_shader::emit::views_versioned() {
+    if !i14_owned_tables() {
         return readable(list, kind, view);
     }
     let bound = host.dynamic_bound_buffer(index);

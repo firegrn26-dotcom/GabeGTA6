@@ -527,7 +527,7 @@ fn record_clamp_as(
     ) else {
         return false;
     };
-    if victory_shader::emit::views_versioned()
+    if (victory_shader::emit::views_versioned() || crate::draw::i14_recovery())
         && (!i13_buffer_span(src, src_offset, bytes) || !i13_buffer_span(dst, 0, bytes)
             || count.is_some_and(|(buffer, offset)| !i13_buffer_span(buffer, offset, 4)))
     {

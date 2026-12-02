@@ -86,7 +86,7 @@ pub(super) fn stage() -> u32 {
         // time (constant_slot). It has not been made compatible with
         // recording-owned, write-once I12 slots. Use the existing CPU
         // fill path, not an unsafe descriptor rewrite.
-        if requested != 0 && std::env::var("GABEGTA6_I12_DYNAMIC_SPLIT").as_deref() == Ok("1") {
+        if requested != 0 && (std::env::var("GABEGTA6_I12_DYNAMIC_SPLIT").as_deref() == Ok("1") || crate::draw::i14_recovery()) {
             tracing::warn!(requested, "I12 fixed dynamic map requires CPU constant fills; CARD_STEPS disabled");
             0
         } else { requested }

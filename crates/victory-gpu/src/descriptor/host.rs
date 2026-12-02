@@ -1949,6 +1949,22 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+// The descriptor may not expose bytes beyond its actual resource.
+fn i14_raw_span(width: u64, offset: u64, len: u64) -> Option<u32> {
+    if !offset.is_multiple_of(16) || offset.checked_add(len)? > width { return None; }
+    let elements = u32::try_from(len / 4).ok()?;
+    (elements != 0).then_some(elements)
+}
+
+#[test]
+fn i14_raw_span_checked() {
+    assert_eq!(i14_raw_span(256, 16, 240), Some(60));
+    assert_eq!(i14_raw_span(256, 8, 32), None);
+    assert_eq!(i14_raw_span(256, 240, 20), None);
+    assert_eq!(i14_raw_span(256, 256, 1), None);
+    assert_eq!(i14_raw_span(u64::MAX, u64::MAX - 15, 32), None);
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -3403,6 +3419,11 @@ impl HostHeap {
             v2.clear_dynamic(first, n);
         }
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            if crate::draw::i14_recovery() && self.i84_remap.is_none() {
+                for (offset, _) in slots.iter().enumerate().filter(|(_, taken)| **taken) {
+                    self.i11_dynamic_metadata(first + offset as u32, None);
+                }
+            }
             let given = slots.iter().filter(|taken| **taken).count() as u32;
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -3424,7 +3445,8 @@ impl HostHeap {
     /// before keep/publish and only for a slot owned by the recording.
     fn i11_dynamic_metadata(&self, index: u32, view: Option<&View>) {
         if index < self.count || index - self.count >= self.dynamic
-            || !self.i84_remap.as_ref().is_some_and(|r| r.v2.is_some())
+            || index >= victory_shader::emit::SLOT_STRIDES_COUNT
+            || !(self.i84_remap.as_ref().is_some_and(|r| r.v2.is_some()) || crate::draw::i14_recovery())
         {
             return;
         }
@@ -3447,8 +3469,12 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
-        self.i11_dynamic_metadata(index, Some(view));
-        self.keep_bound(index, kept.flatten(), bound, Self::i11_address_only(view));
+        let address_only = Self::i11_address_only(view);
+        let metadata = if crate::draw::i14_recovery() && kept.as_ref().is_none_or(|k| k.is_none()) && !address_only {
+            None
+        } else { Some(view) };
+        self.i11_dynamic_metadata(index, metadata);
+        self.keep_bound(index, kept.flatten(), bound, address_only);
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3497,7 +3523,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
-            self.i11_dynamic_metadata(index, Some(&made.view));
+            self.i11_dynamic_metadata(index, (made.kept.is_some() || Self::i11_address_only(&made.view) || !crate::draw::i14_recovery()).then_some(&made.view));
             self.keep_bound(index, made.kept.clone(), made.bound.clone(), Self::i11_address_only(&made.view));
             Some(made.listed)
         })
@@ -3701,7 +3727,15 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let elements = if crate::draw::i14_recovery() {
+            let d = unsafe { buffer.GetDesc() };
+            let Some(n) = i14_raw_span(d.Width, offset, len).filter(|_| d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) else {
+                once!(index, offset, len, "I14 invalid raw SRV span: typed null");
+                self.null_raw_at(index);
+                return;
+            };
+            n
+        } else { (len / 4).clamp(1, u64::from(u32::MAX)) as u32 };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -3743,7 +3777,15 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let elements = if crate::draw::i14_recovery() {
+            let d = unsafe { buffer.GetDesc() };
+            let Some(n) = i14_raw_span(d.Width, offset, len).filter(|_| d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) else {
+                once!(index, offset, len, "I14 invalid raw UAV span: typed null");
+                self.null_raw_uav_at(index);
+                return;
+            };
+            n
+        } else { (len / 4).clamp(1, u64::from(u32::MAX)) as u32 };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -7170,7 +7212,20 @@ void main() { result.Store(0, value); }
     #[test]
     #[ignore = "run separately on Windows WARP with V2 and split dynamic"]
     fn i13_dynamic_srv_uav_keep_exact_shadow_on_warp() {
-        let heap = HostHeap::new(false, 1_245_184).expect("versioned heap");
+        i14_check_dynamic_owners(1_245_184);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run separately on Windows WARP, direct recovery"]
+    fn i14_direct_dynamic_owners_on_warp() {
+        assert!(crate::draw::i14_recovery());
+        i14_check_dynamic_owners(32);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn i14_check_dynamic_owners(count: u32) {
+        let heap = HostHeap::new(false, count).expect("view heap");
         let memory = vec![0u64; 1 << 13];
         let base = (memory.as_ptr() as u64).next_multiple_of(4096);
         for (i, unordered) in [false, true].into_iter().enumerate() {
@@ -7207,7 +7262,17 @@ void main() { result.Store(0, value); }
                 assert_eq!(heap.shows(index, &bound.buffer), Some(true));
                 assert_eq!(heap.shows(index, &replacement.buffer), Some(false));
             }
+            if crate::draw::i14_recovery() {
+                let (_, _, data) = heap.strides.as_ref().expect("flat metadata");
+                let p = *data as *const u32;
+                assert_eq!(unsafe { p.add(first as usize).read_volatile() }, 1);
+            }
             heap.release(first, 3);
+            if crate::draw::i14_recovery() {
+                let (_, _, data) = heap.strides.as_ref().expect("flat metadata");
+                let p = *data as *const u32;
+                assert_eq!(unsafe { p.add(first as usize).read_volatile() }, 0);
+            }
             crate::shadow::unregister(new_key, start);
         }
     }
