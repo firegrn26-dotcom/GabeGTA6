@@ -2449,7 +2449,8 @@ impl HostHeap {
         // Search from `next` on, then from the start (extending past cursor by
         // n - 1 so contiguous runs crossing the cursor are not missed).
         let cursor = *next as usize;
-        let end = self.dynamic as usize;
+        let end = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref())
+            .map_or(self.dynamic, i10g::Remap::transient_end) as usize;
         let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
         let starts = (cursor..end).chain(0..second_end);
         let mut run = 0;
@@ -2487,6 +2488,20 @@ impl HostHeap {
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % end) as u32;
         Some(self.count + first as u32)
+    }
+
+    /// The by-address memory directory holds these slots for the heap's
+    /// life, not a command recording. Keep them out of I12's fixed leaves.
+    pub(crate) fn persistent_dynamic(&self, n: u32) -> Option<u32> {
+        let Some(start) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref())
+            .and_then(i10g::Remap::persistent_start) else { return self.dynamic(n); };
+        if n == 0 || n > self.dynamic - start { return None; }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = &mut guard.1[start as usize..(start + n) as usize];
+        if slots.iter().any(|taken| *taken) { return None; }
+        slots.fill(true);
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        Some(self.count + start)
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3483,6 +3498,9 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        if let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
+            v2.assert_transient_unpublished(to);
+        }
         let _i97_gate = crate::host::i97_descriptor_gate();
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
@@ -3912,6 +3930,9 @@ impl HostHeap {
     }
 
     fn copy_to(&self, to: u32, which: u32) {
+        if let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
+            v2.assert_transient_unpublished(to);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
