@@ -395,6 +395,7 @@ impl Made {
 }
 
 pub(crate) struct HostHeap {
+    generation: usize,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -2159,7 +2160,9 @@ impl HostHeap {
             }
             remap
         });
+        static GENERATION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         let h = HostHeap {
+            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2503,6 +2506,9 @@ impl HostHeap {
         self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         Some(self.count + start)
     }
+
+    /// Process-unique identity even when a title heap address is reused.
+    pub(crate) fn generation(&self) -> usize { self.generation }
 
     /// The title slots this heap has host slots for; fewer than the title's
     /// when the host caps its size.

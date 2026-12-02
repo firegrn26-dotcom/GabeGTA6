@@ -1025,7 +1025,7 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
+    let key = heap.generation();
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
         None => {

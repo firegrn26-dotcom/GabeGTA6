@@ -76,10 +76,20 @@ use crate::shadow::Shadow;
 /// made from older bytes is made again. This is why stage 2 is its own.
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
-    *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
-        Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
+    *STAGE.get_or_init(|| {
+        let requested = match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => 0,
+        };
+        // This optional experiment rewrites CBV descriptors at submission
+        // time (constant_slot). It has not been made compatible with
+        // recording-owned, write-once I12 slots. Use the existing CPU
+        // fill path, not an unsafe descriptor rewrite.
+        if requested != 0 && std::env::var("GABEGTA6_I12_DYNAMIC_SPLIT").as_deref() == Ok("1") {
+            tracing::warn!(requested, "I12 fixed dynamic map requires CPU constant fills; CARD_STEPS disabled");
+            0
+        } else { requested }
     })
 }
 

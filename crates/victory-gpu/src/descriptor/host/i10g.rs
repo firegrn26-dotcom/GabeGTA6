@@ -531,6 +531,135 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run alone on Windows WARP with split dynamic enabled"]
+    fn i12_distinct_title_roots_reclaim_compact_pages_on_warp() {
+        let host = crate::host::host().expect("WARP");
+        let remap = Remap::new(host, 1_245_184, 20_000, 262_144).expect("arena");
+        let (resource, _) = host.upload_buffer(256).expect("resource");
+        let index = 1_200_000;
+        let base = remap.arena.slots.lock().unwrap().live_bytes();
+        for _ in 0..2 {
+            let mut retained = Vec::new();
+            for n in 0..8192u32 {
+                let physical = remap.stage(index).expect("physical descriptor lease");
+                remap.publish(index, &Some(resource.clone()), &None, [4, n, 0], false);
+                retained.push((physical, remap.state.lock().unwrap().root.clone()));
+            }
+            for (n, (physical, root)) in retained.iter().enumerate() {
+                assert_eq!(root.words(index), [*physical, 4, n as u32, 0]);
+            }
+            let live = remap.arena.slots.lock().unwrap().live_bytes();
+            assert!(live <= base + 8192 * (ROOT_BYTES + MID_BYTES + abi::PAGE_BYTES));
+            drop(retained);
+            assert!(remap.arena.slots.lock().unwrap().live_bytes() <= base + ROOT_BYTES + MID_BYTES + abi::PAGE_BYTES);
+        }
+    }
+
+    /// Real descriptors and GPU readback, not just metadata bookkeeping.
+    /// Two recordings own disjoint slots simultaneously. Re-submit one,
+    /// wait/reset, reuse its exact index, and verify the replacement.
+    #[test]
+    #[ignore = "run alone on Windows WARP with split dynamic enabled"]
+    fn i12_fixed_dynamic_gpu_readback_and_reuse_on_warp() {
+        let host = crate::host::host().expect("WARP");
+        let device = &host.device;
+        let heap = super::super::HostHeap::new(false, 1_245_184).expect("heap");
+        let remap = heap.i84_remap.as_ref().and_then(|r| r.v2.as_ref()).expect("V2");
+        assert!(!remap.fixed.is_empty());
+        let _ = host.log_messages();
+        let write = |index: u32, value: u32| {
+            assert!(remap.fixed_index(index).is_some());
+            let (resource, data) = host.upload_buffer(256).expect("source");
+            unsafe { data.cast::<u32>().write(value) };
+            heap.raw_at(index, &resource, 0, 256);
+        };
+        const READ_MAP: &str = r#"
+#define RS "SRV(t0), SRV(t1), DescriptorTable(SRV(t2, flags=DESCRIPTORS_VOLATILE | DATA_VOLATILE)), UAV(u0), RootConstants(num32BitConstants=1,b0)"
+ByteAddressBuffer directory : register(t0);
+ByteAddressBuffer pool : register(t1);
+ByteAddressBuffer source : register(t2);
+RWByteAddressBuffer result : register(u0);
+cbuffer Input : register(b0) { uint logical; };
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {
+    uint mid = directory.Load((logical >> 14) * 4);
+    uint leaf = pool.Load(mid + ((logical >> 8) & 63) * 4);
+    uint4 entry = pool.Load4(leaf + (logical & 255) * 16);
+    result.Store4(0, uint4(source.Load(0), entry.x, entry.y, entry.z));
+}
+"#;
+        let shader = crate::host::compile(READ_MAP, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile fixed map consumer");
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &shader) }.expect("root");
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
+                ..Default::default()
+            })
+        }.expect("pipeline");
+        let output = host.uav_buffer(256).expect("output");
+        let back = host.read_back_buffer(48).expect("readback");
+        let record = |index: u32, at: u64| {
+            let list = host.new_list().expect("list");
+            let gpu = heap.binding_strides_gpu(&list).expect("snapshot");
+            list.keep(&heap.heap);
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootShaderResourceView(0, gpu);
+                list.list.SetComputeRootShaderResourceView(1, remap.arena.gpu);
+                list.list.SetComputeRootDescriptorTable(2, heap.gpu_handle(index));
+                list.list.SetComputeRootUnorderedAccessView(3, output.GetGPUVirtualAddress());
+                list.list.SetComputeRoot32BitConstant(4, index, 0);
+                list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.list.Dispatch(1, 1, 1);
+                list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back, at, &output, 0, 16);
+                list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            list.close();
+            list
+        };
+        let a = heap.dynamic(1).expect("first slot");
+        write(a, 0x1257_9bdf);
+        let first = record(a, 0);
+        let b = heap.dynamic(1).expect("second slot");
+        assert_ne!(a, b);
+        write(b, 0x2468_ace0);
+        let second = record(b, 16);
+        host.execute(&[&first, &second]);
+        host.execute(&[&first]);
+        first.reset();
+        heap.release(a, 1);
+        assert_eq!(remap.state.lock().unwrap().root.words(a), MISSING_WORDS);
+        // Force next allocation to reuse A, not merely a different index.
+        heap.next.lock().unwrap().0 = a - remap.count;
+        let c = heap.dynamic(1).expect("recycled first slot");
+        assert_eq!(c, a);
+        write(c, 0xdead_beef);
+        let third = record(c, 32);
+        host.execute(&[&third]);
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("map");
+            let words = std::slice::from_raw_parts(mapped.cast::<u32>(), 12);
+            let pa = remap.dynamic_at + a - remap.count;
+            let pb = remap.dynamic_at + b - remap.count;
+            assert_eq!(words, [0x1257_9bdf, pa, 0, 0, 0x2468_ace0, pb, 0, 0, 0xdead_beef, pa, 0, 0]);
+            back.Unmap(0, None);
+        }
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error");
+        second.reset();
+        third.reset();
+        heap.release(b, 1);
+        heap.release(c, 1);
+    }
+
+    #[test]
     fn bounded_slot_pool_never_overlaps() {
         let mut slots = Slots { next: 1, ..Default::default() };
         assert_eq!(slots.take(3), Some(1));

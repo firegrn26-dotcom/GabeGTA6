@@ -529,10 +529,10 @@ pub(crate) struct State {
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    fresh_tables: std::collections::HashMap<(usize, u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    dynamic: Vec<DynamicHold>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -547,10 +547,29 @@ pub(crate) struct State {
     recording: u64,
 }
 
-impl Drop for State {
+// V2 must retain the actual host heap and the owners of its physical
+// dynamic descriptors, including after the title releases its heap object.
+// Legacy retains the established release path for the reference profile.
+struct DynamicHold {
+    title: usize,
+    owner: Option<std::sync::Arc<crate::descriptor::host::HostHeap>>,
+    first: u32,
+    n: u32,
+}
+impl DynamicHold {
+    fn new(heap: &crate::descriptor::Heap, first: u32, n: u32) -> Self {
+        let owner = if victory_shader::emit::views_versioned() {
+            Some(heap.host_arc().expect("allocated dynamic slot has a host heap"))
+        } else { None };
+        Self { title: std::ptr::from_ref(heap) as usize, owner, first, n }
+    }
+}
+impl Drop for DynamicHold {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        if let Some(owner) = &self.owner {
+            owner.release(self.first, self.n);
+        } else {
+            crate::descriptor::release_dynamic(self.title, self.first, self.n);
         }
     }
 }
@@ -573,9 +592,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
-        }
+        self.dynamic.clear();
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -2101,7 +2118,8 @@ impl State {
             once!("a root UAV without a bound view heap: the draw is dropped");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let heap_key = if victory_shader::emit::views_versioned() { host.generation() } else { std::ptr::from_ref(heap) as usize };
+        let key = (heap_key, address.unwrap_or(0));
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -2109,7 +2127,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push(DynamicHold::new(heap, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2169,10 +2187,8 @@ impl State {
         };
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
-        let key = (
-            std::ptr::from_ref(heap) as usize,
-            address.unwrap_or(0) | u64::from(biased) << 63,
-        );
+        let heap_key = if victory_shader::emit::views_versioned() { host.generation() } else { std::ptr::from_ref(heap) as usize };
+        let key = (heap_key, address.unwrap_or(0) | u64::from(biased) << 63);
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -2180,7 +2196,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push(DynamicHold::new(heap, index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4426,7 +4442,7 @@ impl State {
                     // SAFETY: a descriptor slot in title memory.
                     h.add(unsafe { (at as *const [u32; 3]).read_unaligned() });
                 }
-                (table, n, h.0)
+                (if victory_shader::emit::views_versioned() { host.generation() } else { 0 }, table, n, h.0)
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -4488,8 +4504,7 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            self.dynamic.push(DynamicHold::new(heap, first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());

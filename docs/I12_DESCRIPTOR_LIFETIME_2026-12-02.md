@@ -12,3 +12,6 @@ Base I11 b5099997, host SHA D464117A...115F7F. Reference completed 120s; Full en
 
 ## Hardware gate
 CI must pass. Reference remains stable control. Full tests split and compact map together. If Full fails, Compact can isolate the new split; do not conclude visual correctness from PASS_DURATION. Watchdog 500 MiB, 120s, 512 MiB mesh. No game assets or private captures.
+
+## Recording ownership and additional test gates
+V2 dynamic allocations now retain the actual Arc<HostHeap> until recording completion/drop, not a possibly reused title heap pointer. Root and fresh-table caches identify the host heap generation in V2; the persistent memory directory uses process-unique heap identity. Legacy allocation release behavior retained. CARD_STEPS (optional submission-time CBV rewriting) explicitly uses CPU fills in split mode, because it is incompatible with the write-once guard. New stress test retains 8192 distinct title roots twice and verifies reclamation, plus real GPU readback with two disjoint live dynamic descriptors, re-submission, reset, and exact slot reuse. The GPU readback uses an independent HLSL map consumer and a one-view source table, not full translated State::bind or arbitrary game shader indices.

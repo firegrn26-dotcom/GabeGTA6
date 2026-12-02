@@ -153,6 +153,28 @@ jobs:
           cargo test --locked -p victory-gpu --lib --features diagnostics
           i12_dynamic_stress_retains_title_snapshots_on_warp
           -- --ignored --nocapture --test-threads=1
+      - name: I12 8192 distinct title versions and compact page reclamation
+        env:
+          VICTORY_D3D12_WARP: '1'
+          GABEGTA6_I10G_ARENA_MB: '64'
+          GABEGTA6_I12_DYNAMIC_SPLIT: '1'
+        run: >-
+          cargo test --locked -p victory-gpu --lib --features diagnostics
+          i12_distinct_title_roots_reclaim_compact_pages_on_warp
+          -- --ignored --nocapture --test-threads=1
+      - name: I12 fixed dynamic GPU readback, re-submit and reuse
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_D3D12_DEBUG: '1'
+          VICTORY_I84_VIEW_REMAP: '1'
+          VICTORY_I84_VIEW_REMAP_FORCE: '1'
+          GABEGTA6_I10G_MODE: 'v2'
+          GABEGTA6_I10G_ARENA_MB: '64'
+          GABEGTA6_I12_DYNAMIC_SPLIT: '1'
+        run: >-
+          cargo test --locked -p victory-gpu --lib --features diagnostics
+          i12_fixed_dynamic_gpu_readback_and_reuse_on_warp
+          -- --ignored --nocapture --test-threads=1
       - name: Clippy shaders
         run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
       - name: Clippy GPU and diagnostics
