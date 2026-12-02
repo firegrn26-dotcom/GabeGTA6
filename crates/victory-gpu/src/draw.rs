@@ -1802,6 +1802,10 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        // I11: a pipeline's stages must observe the same immutable directory.
+        // Preparing later stages can publish descriptors used by earlier ones.
+        let paged = victory_shader::emit::views_versioned();
+        let mut paged_params = Few::<u32, 16>::default();
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -1898,6 +1902,10 @@ impl State {
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
+                        if paged {
+                            paged_params.push(param);
+                            continue;
+                        }
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
@@ -1910,7 +1918,6 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None if victory_shader::emit::views_versioned() => return false,
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -1991,6 +1998,28 @@ impl State {
                     return false;
                 }
             }
+        }
+        if !paged_params.is_empty() {
+            let Some(gpu) = self.heap_buffers(list) else {
+                once!("I11: a paged pipeline has no view heap directory");
+                return false;
+            };
+            // SAFETY: the single immutable snapshot is retained by this list;
+            // every stage's root SRV refers to this exact same snapshot.
+            for &param in paged_params.iter() {
+                unsafe {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, gpu);
+                    }
+                }
+            }
+            static SAID: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+            SAID[usize::from(compute)].call_once(|| {
+                tracing::info!(compute, root_parameters = paged_params.len(),
+                    "I11 paged map bound after complete pipeline preparation");
+            });
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.

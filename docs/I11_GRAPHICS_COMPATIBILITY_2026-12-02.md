@@ -22,3 +22,7 @@ Outstanding: full State::bind multi-stage GPU readback, typed texture/UAV catalo
 ## Additional compatibility and readback
 
 Preserve only explicitly identified RTAS address-only views in the paged metadata even when the D3D12 resource is absent. This maintains the legacy software-BVH address semantics; it is not native ray tracing support. Clear logical metadata on explicit removal and dynamic release, and avoid stale metadata in root raw SRV/UAV slots. Add independent HLSL consumer of the real HostHeap and HostList snapshots: record two lists with different versions of a far title slot, clear the slot before submit, then verify both GPU data and mapped physical indices via readback. This is stronger than allocator-only tests, but still not the complete translated multi-stage State::bind fixture.
+
+### Coherent per-pipeline snapshots
+
+The paged path previously acquired a directory snapshot while preparing each stage. Subsequent stages may publish descriptors, leaving vertex/pixel or mesh-related stages of a single pipeline observing different directory versions. I11 prepares all stages first, then binds a single retained immutable snapshot to every SLOT_STRIDES root parameter. Flat/direct behavior is unchanged. The new one-time log reports compute/graphics and number of root parameters. This change requires hardware confirmation of the normal bind path; the independent HostList readback test is not a full game-pipeline test.
