@@ -50,6 +50,10 @@ impl TablePlan {
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
             .collect();
+        // A draw-evaluable indexed access can be the only known use of
+        // its table. Do not lose that group just because native.used has
+        // no statically declared view there.
+        slots.extend(indexed.iter().map(|u| u.table_slot));
         slots.sort_unstable();
         slots.dedup();
         let mut groups: Vec<_> = slots
@@ -85,6 +89,11 @@ impl TablePlan {
         }
         Self { groups, direct }
     }
+}
+
+fn i13_indexed_offset(index: &RootIndexedView, constant: u32) -> u32 {
+    // Match the translator's 32-bit wrapping address arithmetic.
+    index.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(index.shift))) / 32
 }
 
 impl TableGroup {
@@ -4308,6 +4317,38 @@ impl State {
         }
     }
 
+    // Root-indexed resources not in native.used still need materializing
+    // and state/owner preparation when the table is bound in place.
+    fn indexed_table_entries(&self, list: &HostList, group: &TableGroup, compute: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else { return };
+        let Some(heap) = self.heap_of(table) else { return };
+        if heap.samplers() { return; }
+        let Some(host) = heap.host() else { return };
+        let mut selected: Vec<u32> = group.indexed.iter().map(|u| {
+            i13_indexed_offset(u, self.user_value(compute, u.constant_slot, RootType::Constants, u.constant_dword))
+        }).collect();
+        selected.sort_unstable();
+        selected.dedup();
+        for offset in selected {
+            if group.entry(offset).is_some() { continue; }
+            let Some(handle) = table.checked_add(u64::from(offset) * 32) else { continue };
+            let Some(index) = heap.index(handle) else { continue };
+            if let Some(view) = host.mirror(index, handle, true)
+                && let Some(kind) = view_kind(&view)
+            {
+                readable_bound(list, kind, &view, host.bound_buffer_copy(index, &view));
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                } else { host.slot_tabled(index); }
+                #[cfg(feature = "diagnostics")]
+                {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| tracing::info!(index, table_slot = group.slot, "I13 direct root-indexed table entry prepared"));
+                }
+            }
+        }
+    }
+
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -4372,7 +4413,7 @@ impl State {
                                                 RootType::Constants,
                                                 index.constant_dword,
                                             );
-                                            index.byte_offset.wrapping_add(constant << index.shift) / 32
+                                            i13_indexed_offset(index, constant)
                                         })
                                         .max()
                                 }).flatten();
@@ -4389,6 +4430,13 @@ impl State {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
+            }
+        }
+        if victory_shader::emit::views_versioned() {
+            for group in &plan.groups {
+                if !selected_slot(&fresh, group.slot) && !group.indexed.is_empty() {
+                    self.indexed_table_entries(list, group, compute);
+                }
             }
         }
         let mut made = Few::default();
@@ -4421,7 +4469,7 @@ impl State {
                         index.constant_dword,
                     );
                     // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
+                    i13_indexed_offset(index, constant)
                 })
                 .collect();
             selected.sort_unstable();
@@ -4432,6 +4480,11 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                if victory_shader::emit::views_versioned() {
+                    // A V2 table marked for a snapshot cannot silently
+                    // fall back to an unprepared title table.
+                    made.push((slot, u32::MAX));
+                }
                 continue;
             }
             // The table and what its entries hold (record words).
@@ -4466,7 +4519,7 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                        readable_dynamic(list, host, first + u.table_offset_dwords / 8, u.kind, &view);
                     }
                 }
                 for k in selected {
@@ -4477,7 +4530,7 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
-                        readable(list, kind, &view);
+                        readable_dynamic(list, host, first + k, kind, &view);
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -4545,7 +4598,7 @@ impl State {
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            readable_dynamic(list, host, index, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
                             if kind == ResourceType::Srv {
@@ -4599,7 +4652,7 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            readable_dynamic(list, host, index, kind, &view);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -5551,6 +5604,19 @@ impl RecordHash {
     }
 }
 
+fn readable_dynamic(list: &HostList, host: &crate::descriptor::host::HostHeap, index: u32, kind: ResourceType, view: &View) {
+    if !victory_shader::emit::views_versioned() {
+        return readable(list, kind, view);
+    }
+    let bound = host.dynamic_bound_buffer(index);
+    // A refused buffer view maps to a null. Do not issue writes or
+    // refreshes against a different shadow found by re-resolving it.
+    if bound.is_none() && crate::descriptor::host::buffer_range(view).is_some() {
+        return;
+    }
+    readable_bound(list, kind, view, bound);
+}
+
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
     readable_bound(list, kind, view, None);
 }
@@ -5885,6 +5951,19 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{Root, State, i92_suspect_indirect_draw, staging_budget_per_frame};
+
+    #[test]
+    fn i13_indexed_only_tables_are_not_lost() {
+        use victory_shader::resource::RootIndexedView;
+        let access = RootIndexedView { table_slot: 8, constant_slot: 3, constant_dword: 2, byte_offset: 32, shift: 5 };
+        let plan = super::TablePlan::new(&[], &[access]);
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].slot, 8);
+        assert_eq!(plan.groups[0].indexed, [access]);
+        assert!(plan.direct.is_empty());
+        assert_eq!(super::i13_indexed_offset(&access, 5), 6);
+        assert_eq!(super::i13_indexed_offset(&access, u32::MAX), 0);
+    }
 
     #[test]
     fn i98_isolation_matches_only_exact_pair_and_ordinary_indirect_draw() {

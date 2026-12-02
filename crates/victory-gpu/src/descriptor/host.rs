@@ -3440,14 +3440,15 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let mut bound = None;
+        let kept = make_twinned_bound(view, self.at(index), self.twin(index), &mut bound);
         if kept.is_none() {
             null_for(view, self.at(index));
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.i11_dynamic_metadata(index, Some(view));
-        self.keep_bound(index, kept.flatten(), None, Self::i11_address_only(view));
+        self.keep_bound(index, kept.flatten(), bound, Self::i11_address_only(view));
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3478,14 +3479,15 @@ impl HostHeap {
                     return None;
                 }
                 let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                let mut bound = None;
+                let kept = make_twinned_bound(&view, views.slot(at), Some(views.slot(at + 1)), &mut bound)?;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
+                views.made.insert(words, ListView { view, at, twin, kept, bound, listed });
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -3496,7 +3498,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.i11_dynamic_metadata(index, Some(&made.view));
-            self.keep_bound(index, made.kept.clone(), None, Self::i11_address_only(&made.view));
+            self.keep_bound(index, made.kept.clone(), made.bound.clone(), Self::i11_address_only(&made.view));
             Some(made.listed)
         })
     }
@@ -3664,6 +3666,20 @@ impl HostHeap {
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::info!(index, bytes = bound.2, "I9.5 exact bound shadow refresh active");
             }
+        }
+        Some(bound)
+    }
+
+    /// I13: the recording owns this dynamic slot exclusively; unlike
+    /// title slots it has no Made record. Its descriptor and the copy
+    /// selected when creating it stay paired until the recording releases it.
+    pub(crate) fn dynamic_bound_buffer(&self, index: u32) -> Option<BoundBuffer> {
+        if index < self.count || index - self.count >= self.dynamic { return None; }
+        let bound = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).bound.clone()?;
+        #[cfg(feature = "diagnostics")]
+        {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::info!(index, bytes = bound.2, "I13 recording-owned descriptor exact bound shadow active"));
         }
         Some(bound)
     }
@@ -7137,6 +7153,54 @@ void main() { result.Store(0, value); }
         }
     }
 
+    /// Regression: both the fresh descriptor and a copied CPU descriptor
+    /// retain the same exact shadow, even after the title registry changes.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "run separately on Windows WARP with V2 and split dynamic"]
+    fn i13_dynamic_srv_uav_keep_exact_shadow_on_warp() {
+        let heap = HostHeap::new(false, 1_245_184).expect("versioned heap");
+        let memory = vec![0u64; 1 << 13];
+        let base = (memory.as_ptr() as u64).next_multiple_of(4096);
+        for (i, unordered) in [false, true].into_iter().enumerate() {
+            let start = base + i as u64 * 4096;
+            let old_key = start as usize;
+            let new_key = old_key + 1;
+            let resource: [u32; 14] = [1, 0, 0, 0, 256, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            let words = if unordered {
+                [39, 1, 0, 0, 32, 0, 0, 0, 1, 0]
+            } else {
+                [39, 1, 5768, 0, 0, 0, 32, 0, 1, 0]
+            };
+            desc[..10].copy_from_slice(&words);
+            (desc[10], desc[11]) = (start as u32, (start >> 32) as u32);
+            let view = View::Placed(unordered, resource, desc);
+            let [view_index, generation] = super::super::words_for(view.clone());
+            let record = [VIEW_TAG, view_index, generation];
+            crate::shadow::register(old_key, start, 256);
+            let original = crate::shadow::find(start, 256).expect("first resource");
+            let first = heap.dynamic(3).expect("recording slots");
+            heap.make_at(first, &view);
+            let recording = i as u64 + 1;
+            heap.make_listed(recording, record, first + 1).expect("CPU descriptor");
+            crate::shadow::unregister(old_key, start);
+            crate::shadow::register(new_key, start, 256);
+            let replacement = crate::shadow::find(start, 256).expect("replacement resource");
+            assert_ne!(original.buffer, replacement.buffer);
+            heap.make_listed(recording, record, first + 2).expect("cached CPU descriptor");
+            for index in first..first + 3 {
+                let (bound, address, bytes) = heap.dynamic_bound_buffer(index).expect("exact recording owner");
+                assert_eq!((address, bytes), (start, 128));
+                assert!(std::sync::Arc::ptr_eq(&bound, &original));
+                assert_eq!(heap.shows(index, &bound.buffer), Some(true));
+                assert_eq!(heap.shows(index, &replacement.buffer), Some(false));
+            }
+            heap.release(first, 3);
+            crate::shadow::unregister(new_key, start);
+        }
+    }
+
     /// Such a view is made on a copy of its own bytes, and that copy is the one
     /// brought up to date for it; another's is its buffer's.
     #[test]
@@ -7692,6 +7756,7 @@ struct ListView {
     at: u32,
     twin: bool,
     kept: Kept,
+    bound: Option<BoundBuffer>,
     listed: Listed,
 }
 
