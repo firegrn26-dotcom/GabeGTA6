@@ -3730,7 +3730,8 @@ impl HostHeap {
         let elements = if crate::draw::i14_recovery() {
             let d = unsafe { buffer.GetDesc() };
             let Some(n) = i14_raw_span(d.Width, offset, len).filter(|_| d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) else {
-                once!(index, offset, len, "I14 invalid raw SRV span: typed null");
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!(index, offset, len, "I14 invalid raw SRV span: typed null"));
                 self.null_raw_at(index);
                 return;
             };
@@ -3780,7 +3781,8 @@ impl HostHeap {
         let elements = if crate::draw::i14_recovery() {
             let d = unsafe { buffer.GetDesc() };
             let Some(n) = i14_raw_span(d.Width, offset, len).filter(|_| d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) else {
-                once!(index, offset, len, "I14 invalid raw UAV span: typed null");
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!(index, offset, len, "I14 invalid raw UAV span: typed null"));
                 self.null_raw_uav_at(index);
                 return;
             };
