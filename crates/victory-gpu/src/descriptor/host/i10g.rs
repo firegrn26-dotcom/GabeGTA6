@@ -382,4 +382,34 @@ mod tests {
         assert_eq!(new.words(index)[0], physical_b);
     }
 
+    #[test]
+    #[ignore = "run alone on Windows WARP with V2 enabled"]
+    fn i11_dynamic_descriptor_metadata_and_clear_on_warp() {
+        let host = crate::host::host().expect("WARP");
+        let heap = super::super::HostHeap::new(false, 1_245_184).expect("versioned heap");
+        let remap = heap.i84_remap.as_ref().and_then(|r| r.v2.as_ref()).expect("V2");
+        let index = heap.dynamic(1).expect("dynamic slot");
+        let (resource, _) = host.upload_buffer(256).expect("resource");
+        // Metadata for a title address is copied into the real dynamic
+        // entry, not kept at zero. Use a structure view as a pure address
+        // fixture (no dereference of title memory).
+        let mut desc = [0u32; 10];
+        desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        desc[4] = 0x1234_5600;
+        desc[5] = 0x42;
+        let view = crate::descriptor::View::Shader(0, Some(desc));
+        heap.i11_dynamic_metadata(index, Some(&view));
+        heap.keep(index, Some(resource.clone()));
+        let physical = remap.dynamic_at + index - remap.count;
+        let old = remap.state.lock().unwrap().root.clone();
+        assert_eq!(old.words(index), [physical, 0, 0x1234_5600, 0x42]);
+        // A real constant-buffer write must clear previous metadata.
+        let gpu = unsafe { resource.GetGPUVirtualAddress() };
+        heap.constant_at(index, &resource, gpu, 256);
+        assert_eq!(remap.state.lock().unwrap().root.words(index), [physical, 0, 0, 0]);
+        assert_eq!(old.words(index), [physical, 0, 0x1234_5600, 0x42]);
+        heap.release(index, 1);
+        assert_eq!(remap.state.lock().unwrap().root.words(index), [abi::MISSING, 0, 0, 0]);
+    }
+
 }

@@ -2224,7 +2224,9 @@ impl State {
         // heap's table of strides, whose GPU address is aligned; tagged so it
         // is not a title resource's.)
         const ONCE: usize = usize::MAX - 0x5e;
-        let per_heap = sweep_per_heap();
+        // A paged root belongs to one heap; a sweep/retention marker for
+        // another heap cannot stand in for it.
+        let per_heap = sweep_per_heap() || victory_shader::emit::views_versioned();
         if !list.first_use(if per_heap { gpu as usize | 1 } else { ONCE }) {
             return host.binding_strides_gpu(list);
         }

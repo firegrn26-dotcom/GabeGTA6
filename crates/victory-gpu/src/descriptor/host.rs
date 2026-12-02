@@ -1862,6 +1862,9 @@ pub(crate) fn probe_view_limit() {
         if remap {
             victory_shader::emit::set_views_remapped(true);
             victory_shader::emit::set_views_versioned(i10g::config().mode == i10g::Mode::Versioned);
+            if victory_shader::emit::views_versioned() {
+                tracing::info!("I11 paged shader-cache ABI separated from legacy remap");
+            }
             tracing::warn!(views, "I8.4 opt-in NVIDIA title-view remapping enabled; title slots assigned on demand, no slot recycling");
         } else if remap_requested {
             tracing::warn!(views, "I8.4 remapping requested but host heap is not capped; using normal direct descriptor indexing");
@@ -3386,6 +3389,24 @@ impl HostHeap {
         }
     }
 
+    /// I11: dynamic table entries must carry the same address/stride
+    /// metadata as their title counterparts in the paged map. This runs
+    /// before keep/publish and only for a slot owned by the recording.
+    fn i11_dynamic_metadata(&self, index: u32, view: Option<&View>) {
+        if index < self.count || index - self.count >= self.dynamic
+            || !self.i84_remap.as_ref().is_some_and(|r| r.v2.is_some())
+        {
+            return;
+        }
+        if let Some((_, _, data)) = &self.strides {
+            let stride = view.and_then(view_stride).unwrap_or(0);
+            let kind = view.map_or(0, view_kind);
+            // SAFETY: the logical dynamic range was checked at heap creation.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride | kind) };
+            write_view_address(*data, index, view);
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
@@ -3395,6 +3416,7 @@ impl HostHeap {
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
+        self.i11_dynamic_metadata(index, Some(view));
         self.keep(index, kept.flatten());
     }
 
@@ -3443,6 +3465,7 @@ impl HostHeap {
             } else {
                 self.clear_twin(index);
             }
+            self.i11_dynamic_metadata(index, Some(&made.view));
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })
@@ -3470,6 +3493,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        self.i11_dynamic_metadata(index, None);
         if index < self.count && self.i84_remap.as_ref().is_some_and(|r| r.v2.is_some()) {
             self.clear_twin(index);
             self.keep(index, None);
@@ -3551,7 +3575,7 @@ impl HostHeap {
     fn keep_bound(&self, index: u32, resource: Kept, bound: Option<BoundBuffer>) {
         if let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
             let mut metadata = [0; 3];
-            if index < self.count && let Some((_, _, data)) = &self.strides {
+            if index < self.count + self.dynamic && let Some((_, _, data)) = &self.strides {
                 use victory_shader::emit::VIEW_ADDRESSES;
                 unsafe {
                     metadata[0] = (*data as *const u32).add(index as usize).read_volatile();
@@ -3777,7 +3801,11 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        // A live dynamic CBV must have a non-missing paged-map entry even
+        // if the legacy slot-holds shortcut was explicitly disabled.
+        self.i11_dynamic_metadata(index, None);
+        let versioned = self.i84_remap.as_ref().is_some_and(|r| r.v2.is_some());
+        self.keep(index, (holds || versioned).then(|| buffer.clone()));
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic

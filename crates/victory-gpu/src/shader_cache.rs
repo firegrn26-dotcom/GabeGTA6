@@ -174,6 +174,8 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    // Set descriptor ABI before translation even when disk caching is disabled.
+    crate::descriptor::host::probe_view_limit();
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
@@ -525,6 +527,30 @@ mod tests {
                 prims: vec![4, 5],
             }),
         }
+    }
+
+    // Run in a separate process: these switches are process-global.
+    #[test]
+    #[ignore = "run alone on Windows WARP"]
+    fn i11_shader_cache_separates_flat_and_paged_maps() {
+        use victory_shader::emit::{set_views_remapped, set_views_versioned, views_remapped, views_versioned};
+        crate::descriptor::host::probe_view_limit();
+        let saved = (views_remapped(), views_versioned());
+        set_views_remapped(false);
+        set_views_versioned(false);
+        let direct = build();
+        set_views_remapped(true);
+        let flat = build();
+        set_views_versioned(true);
+        let paged = build();
+        set_views_versioned(false);
+        let flat_again = build();
+        set_views_remapped(saved.0);
+        set_views_versioned(saved.1);
+        assert_ne!(direct, flat);
+        assert_ne!(flat, paged);
+        assert_ne!(direct, paged);
+        assert_eq!(flat, flat_again);
     }
 
     #[test]
