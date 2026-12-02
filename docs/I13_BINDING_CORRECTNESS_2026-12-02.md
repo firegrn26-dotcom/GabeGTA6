@@ -10,3 +10,9 @@ Base I12 7050932b, test host SHA DDF1AF2B...0506A72. I12 Full reported GPU_OR_HO
 - Keep I12 compact arena, dynamic split, persistent reservation, heap retention, I11 ABI, 128MiB default, 384000 dynamic slots, 512MiB mesh, 120s, 500MiB watchdog. No changes to shader cache ABI or separate performance branch.
 - Regression tests: indexed-only plan and wrapping arithmetic; real WARP SRV/UAV owner identity with unchanged records and registry replacement, copied CPU descriptor included. Existing WARP tests retained.
 - Remaining: full graphics pass correctness, GPU based validation, indirect argument/read state audits, three failed compute PSOs, light probes and actual gameplay quality. No guarantee that the two binding defects explain the hang.
+
+## Additional I13 gates
+- Record the actual retained paged root (not current title heap) for four historical DRED pairs at power-of-two occurrences through 256. Trace declared and draw-evaluable indexed entries, original/actual logical indices, physical index and metadata; not proof of actual per-lane shader accesses.
+- Ambient stand-in gets resource description from its own dynamic descriptor's retained resource. Probe handles reject missing owners or wrong resource dimensions in V2. No new GPU light probe dispatch enabled.
+- Bound indirect source/count/destination by actual D3D12 buffer extents; retain argument clamp and its barriers. I9.2 standalone mode excludes windows as well as batching. No global batch disable.
+- Full enables existing structural inspection of the three refused compute PSOs, including a validator check when available, without signing retry or shader rewrite. Inspect profile additionally requests CPU D3D12 debug layer; Validation remains the GPU-based diagnostic profile. Neither is used as a performance baseline.

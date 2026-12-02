@@ -475,7 +475,9 @@ fn i77_inspect_compute(
     samplers: usize,
     original: &windows::core::Error,
 ) -> Option<ID3D12PipelineState> {
-    if !crate::switch::on("VICTORY_I77_PSO_INSPECT") || !i77_target_compute(&shader.hash) {
+    let inspect = crate::switch::on("VICTORY_I77_PSO_INSPECT")
+        || std::env::var("GABEGTA6_I13_PSO_INSPECT").as_deref() == Ok("1");
+    if !inspect || !i77_target_compute(&shader.hash) {
         return None;
     }
     let translated = shader.translated()?;

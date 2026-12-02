@@ -189,6 +189,8 @@ jobs:
           cargo test --locked -p victory-gpu --lib --features diagnostics
           i13_dynamic_srv_uav_keep_exact_shadow_on_warp
           -- --ignored --nocapture --test-threads=1
+      - name: I13 indirect span overflow and resource bound regression
+        run: cargo test --locked -p victory-gpu --lib i13_indirect_spans_reject_overflow_and_out_of_resource -- --nocapture
       - name: Clippy shaders
         run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
       - name: Clippy GPU and diagnostics

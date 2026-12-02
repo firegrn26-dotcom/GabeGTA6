@@ -2,7 +2,7 @@
 param(
     [switch]$SelfTest,
     [string]$GameExe,
-    [ValidateSet('Reference','DirectControl','Identity','Limited','Compact','Full','Validation')][string]$Profile = 'Reference',
+    [ValidateSet('Reference','DirectControl','Identity','Limited','Compact','Full','Inspect','Validation')][string]$Profile = 'Reference',
     [ValidateRange(262144,499999)][int]$DynamicSlots = 384000,
     [ValidateRange(0,2097152)][int]$TitleLimit = 0,
     [ValidateRange(64,256)][int]$ArenaMB = 128,
@@ -40,20 +40,23 @@ $mode = switch ($Profile) {
     'Limited' { 'v2' }
     'Compact' { 'v2' }
     'Full' { 'v2' }
+    'Inspect' { 'v2' }
     'Validation' { 'v2' }
     default { 'legacy' }
 }
 if ($TitleLimit -eq 0) { $TitleLimit = if ($Profile -in @('Identity','Limited')) { 500000 } else { 2097152 } }
-$remap = $Profile -in @('Identity','Limited','Compact','Full','Validation')
+$remap = $Profile -in @('Identity','Limited','Compact','Full','Inspect','Validation')
 $settings = @{
     GABEGTA6_I10G_MODE = $mode
-    GABEGTA6_I12_DYNAMIC_SPLIT = $(if ($Profile -in @('Full','Validation')) { '1' } else { '0' })
+    GABEGTA6_I12_DYNAMIC_SPLIT = $(if ($Profile -in @('Full','Inspect','Validation')) { '1' } else { '0' })
     GABEGTA6_I10G_DYNAMIC = [string]$DynamicSlots
     GABEGTA6_I10G_LIMIT = [string]$TitleLimit
     GABEGTA6_I10G_ARENA_MB = [string]$ArenaMB
     GABEGTA6_I10G_FRESH_FROM = [string]$FreshFrom
     GABEGTA6_I10G_DIRECT_DYNAMIC = $(if ($Profile -eq 'DirectControl') { '1' } else { '0' })
     GABEGTA6_I10G_VALIDATION = $(if ($Profile -eq 'Validation') { '1' } else { '0' })
+    GABEGTA6_I13_DEBUG = $(if ($Profile -eq 'Inspect') { '1' } else { '0' })
+    GABEGTA6_I13_PSO_INSPECT = $(if ($mode -eq 'v2') { '1' } else { '0' })
     GABEGTA6_I86_IDENTITY_LOW_SLOTS = '1'
     GABEGTA6_I88_RECYCLE_CLEARED_SLOTS = '1'
     GABEGTA6_I89_SKIP_WIND_COMPUTE = $null
@@ -94,6 +97,7 @@ $compact = $false; $fixed = $false; $rewrite = $false
 $boundShadow = $false; $indexedEntry = $false; $pipelineMap = $false
 $gate = $false; $skip = $false; $gpu = $false; $arena = $false; $heap = $false
 $missRecords = 0
+$traceRecords = 0; $psoRecords = 0; $spanRefusals = 0
 $seconds = 0.0
 if ($stderr.Count -eq 1) {
     $p = $stderr[0].FullName
@@ -114,6 +118,9 @@ if ($stderr.Count -eq 1) {
     $gpu = Select-String -LiteralPath $p -Pattern 'DEVICE_HUNG|0x887A0006|host GPU failure|device removed' -Quiet
     $arena = Select-String -LiteralPath $p -SimpleMatch 'I10G immutable map arena exhausted' -Quiet
     $heap = Select-String -LiteralPath $p -SimpleMatch 'host view heaps hold' -Quiet
+    $traceRecords = @(Select-String -LiteralPath $p -SimpleMatch 'I13 exact retained table map entry').Count
+    $psoRecords = @(Select-String -LiteralPath $p -SimpleMatch 'I7.7 refused compute PSO: bounded structural diagnosis').Count
+    $spanRefusals = @(Select-String -LiteralPath $p -Pattern 'I13 indirect clamp span refused|I13 indirect source/count outside actual host resource|I13 clamped arguments outside actual scratch resource').Count
     $missRecords = @(Select-String -LiteralPath $p -SimpleMatch 'I10G descriptor allocation or range limit: binding a typed null').Count
 }
 if ($mem.Count -eq 1) {
@@ -122,7 +129,7 @@ if ($mem.Count -eq 1) {
 }
 $verified = $stderr.Count -eq 1 -and $heap -and (-not $gate) -and (-not $skip) -and ($remapSeen -eq $remap)
 if ($mode -eq 'v2') { $verified = $verified -and $map -and $snap -and $typed -and $cacheAbi -and $compact -and $pipelineMap }
-if ($Profile -in @('Full','Validation')) { $verified = $verified -and $fixed -and (-not $rewrite) }
+if ($Profile -in @('Full','Inspect','Validation')) { $verified = $verified -and $fixed -and (-not $rewrite) }
 if ($mode -eq 'identity') { $verified = $verified -and $identitySeen -and (-not $map) }
 $status = 'NOT_VERIFIED'
 if ($arena) { $status = 'MAP_ARENA_EXHAUSTED' }
@@ -150,6 +157,9 @@ elseif ($verified) { $status = 'PASS_DURATION' }
     "ExactDynamicBoundShadow=$boundShadow"
     "DirectIndexedEntry=$indexedEntry"
     "PipelineMapBound=$pipelineMap"
+    "SnapshotTraceRecords=$traceRecords"
+    "PsoInspectionRecords=$psoRecords"
+    "IndirectSpanRefusals=$spanRefusals"
     "DynamicLifetimeViolation=$rewrite"
     "TypedNullCatalog=$typed"
     "IdentityMarker=$identitySeen"

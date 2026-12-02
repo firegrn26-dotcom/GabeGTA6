@@ -3643,6 +3643,17 @@ impl HostHeap {
         }
     }
 
+    /// Get the actual resource behind an owned temporary descriptor.
+    pub(crate) fn dynamic_resource(&self, index: u32) -> Option<ID3D12Resource> {
+        if index < self.count || index - self.count >= self.dynamic { return None; }
+        self.kept_in(index)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn snapshot_words(&self, list: &crate::host::HostList, gpu: u64, index: u32) -> Option<[u32; 4]> {
+        self.i84_remap.as_ref()?.v2.as_ref()?.snapshot_words(list, gpu, index)
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).resource.clone()

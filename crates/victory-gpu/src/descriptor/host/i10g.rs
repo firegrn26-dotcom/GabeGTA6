@@ -442,6 +442,16 @@ impl Remap {
     }
 
     #[cfg(feature = "diagnostics")]
+    pub(super) fn snapshot_words(&self, list: &HostList, gpu: u64, index: u32) -> Option<[u32; 4]> {
+        if index >= self.count + self.dynamic { return None; }
+        let root = list.remap_snapshot::<Root>(gpu)?;
+        if !Arc::ptr_eq(&root.block.arena, &self.arena) { return None; }
+        // Serialize diagnostic CPU reads with fixed-page publications.
+        let _held = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some(root.words(index))
+    }
+
+    #[cfg(feature = "diagnostics")]
     pub(super) fn debug_slot(&self, index: u32) -> String {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         format!("I10G words={:?} writes={} misses={} pending={} I12 fixed_writes={} fixed_clears={}", state.root.words(index), state.writes, state.misses, state.pending.contains_key(&index), state.fixed_writes, state.fixed_clears)

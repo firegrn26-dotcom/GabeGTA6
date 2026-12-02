@@ -1026,7 +1026,9 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer only in builds with diagnostics.
         let i10g_validation = std::env::var("GABEGTA6_I10G_VALIDATION").as_deref() == Ok("1");
-        let debug = cfg!(feature = "diagnostics") && (crate::switch::on("VICTORY_D3D12_DEBUG") || i10g_validation);
+        let i13_debug = std::env::var("GABEGTA6_I13_DEBUG").as_deref() == Ok("1");
+        let debug = cfg!(feature = "diagnostics") && (crate::switch::on("VICTORY_D3D12_DEBUG") || i10g_validation || i13_debug);
+        if debug && i13_debug { tracing::info!("I13 CPU D3D12 debug layer requested"); }
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -2587,7 +2589,7 @@ struct Deferred {
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
     /// Immutable I10G directory versions pinned until this recording resets.
-    remap_snapshots: std::collections::HashMap<u64, std::sync::Arc<dyn Send + Sync>>,
+    remap_snapshots: std::collections::HashMap<u64, std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -7852,6 +7854,12 @@ impl HostList {
 
     pub(crate) fn keep_remap_snapshot(&self, gpu: u64, root: std::sync::Arc<impl Send + Sync + 'static>) {
         self.deferred().remap_snapshots.entry(gpu).or_insert(root);
+    }
+
+    /// Diagnostic-only access to the exact retained root.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn remap_snapshot<T: Send + Sync + 'static>(&self, gpu: u64) -> Option<std::sync::Arc<T>> {
+        self.deferred().remap_snapshots.get(&gpu)?.clone().downcast::<T>().ok()
     }
 
     /// Whether this is the first time since the reset that the list asks

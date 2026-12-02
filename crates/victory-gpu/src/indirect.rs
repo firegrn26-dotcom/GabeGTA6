@@ -424,6 +424,25 @@ fn validate_layout(
     (bytes <= u64::from(u32::MAX)).then_some(bytes)
 }
 
+// Root SRVs/UAVs have no hardware descriptor bounds. Check the actual
+// host resource width, not just the title shadow's logical extent.
+fn i13_span_fits(width: u64, offset: u64, bytes: u64) -> bool {
+    offset.checked_add(bytes).is_some_and(|end| end <= width)
+}
+pub(crate) fn i13_buffer_span(buffer: &ID3D12Resource, offset: u64, bytes: u64) -> bool {
+    let desc = unsafe { buffer.GetDesc() };
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && i13_span_fits(desc.Width, offset, bytes)
+}
+
+#[test]
+fn i13_indirect_spans_reject_overflow_and_out_of_resource() {
+    assert!(i13_span_fits(256, 240, 16));
+    assert!(!i13_span_fits(256, 241, 16));
+    assert!(!i13_span_fits(256, u64::MAX - 3, 16));
+    assert!(!i13_span_fits(256, 257, 0));
+    assert!(i13_span_fits(256, 256, 0));
+}
+
 /// Records, in `list`, the non-destructive clamp of up to `records` records of
 /// `kind` (PC argument numbering) `stride` bytes apart from `src` (and bounded
 /// by the 32-bit count in `count` when given) into a device-local scratch
@@ -508,6 +527,13 @@ fn record_clamp_as(
     ) else {
         return false;
     };
+    if victory_shader::emit::views_versioned()
+        && (!i13_buffer_span(src, src_offset, bytes) || !i13_buffer_span(dst, 0, bytes)
+            || count.is_some_and(|(buffer, offset)| !i13_buffer_span(buffer, offset, 4)))
+    {
+        tracing::warn!(kind, stride, records, src_offset, bytes, "I13 indirect clamp span refused");
+        return false;
+    }
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {

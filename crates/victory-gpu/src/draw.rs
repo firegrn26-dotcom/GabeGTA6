@@ -410,6 +410,21 @@ fn i92_suspect_indirect_draw(kind: u32, pipeline: &str) -> bool {
     kind == 0 && pipeline == "[vertex b33a788ba3adc9bf, pixel 0fc6cbeb2f7104f6]"
 }
 
+/// Observe previously localized DRAW pairs without skipping any.
+#[cfg(feature = "diagnostics")]
+fn i13_trace_binding(pipeline: &str) -> bool {
+    let pair = match pipeline {
+        "[vertex b33a788ba3adc9bf, pixel 0fc6cbeb2f7104f6]" => 0,
+        "[vertex 643bfd75255b460a, pixel f174d9d1fbbec89d]" => 1,
+        "[vertex 35ae5ac539b11bdb, pixel ab3e927611ba3404]" => 2,
+        "[vertex 167501e87c356551, pixel 9727fc3c51b2f11c]" => 3,
+        _ => return false,
+    };
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let n = COUNTS[pair].fetch_add(1, Ordering::Relaxed) + 1;
+    n <= 256 && n.is_power_of_two()
+}
+
 fn i92_serial_indirect_draw(kind: u32, pipeline: &str) -> bool {
     #[cfg(feature = "diagnostics")]
     {
@@ -1832,6 +1847,10 @@ impl State {
         // Preparing later stages can publish descriptors used by earlier ones.
         let paged = victory_shader::emit::views_versioned();
         let mut paged_params = Few::<u32, 16>::default();
+        #[cfg(feature = "diagnostics")]
+        let trace_bind = paged && i13_trace_binding(&p.name);
+        #[cfg(feature = "diagnostics")]
+        let mut trace_entries = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -1845,6 +1864,23 @@ impl State {
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            if trace_bind {
+                let base = |slot: u8| made.iter().find(|m| m.0 == slot).map_or_else(
+                    || self.user_value(compute, slot, RootType::Table, 0), |m| m.1);
+                for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler).take(32) {
+                    let title = self.user_value(compute, u.slot, RootType::Table, 0).wrapping_add(u.table_offset_dwords.wrapping_mul(4)) / 32;
+                    let actual = base(u.slot).wrapping_add(u.table_offset_dwords.wrapping_mul(4)) / 32;
+                    trace_entries.push((stage.shader.hash.clone(), Some(u.kind), u.slot, title, actual));
+                }
+                for u in t.host.root_indexed_views.iter().take(16) {
+                    let constant = self.user_value(compute, u.constant_slot, RootType::Constants, u.constant_dword);
+                    let offset = u.byte_offset.wrapping_add(constant.wrapping_shl(u32::from(u.shift)));
+                    let title = self.user_value(compute, u.table_slot, RootType::Table, 0).wrapping_add(offset) / 32;
+                    let actual = base(u.table_slot).wrapping_add(offset) / 32;
+                    trace_entries.push((stage.shader.hash.clone(), None, u.table_slot, title, actual));
+                }
             }
             if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
                 self.ambient_tables.clear();
@@ -2039,6 +2075,19 @@ impl State {
                     } else {
                         l.SetGraphicsRootShaderResourceView(param, gpu);
                     }
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            if trace_bind {
+                let heap = self.heaps.iter().filter(|&&h| h != 0)
+                    .map(|&h| crate::descriptor::heap(h as This)).find(|h| !h.samplers()).and_then(|h| h.host());
+                tracing::info!(pipeline = %p.name, frame = crate::queue::presented(), compute,
+                    gpu = format_args!("{gpu:#x}"), entries = trace_entries.len(), "I13 retained snapshot binding");
+                for (shader, expected, table_slot, title, logical) in trace_entries {
+                    let words = heap.and_then(|h| h.snapshot_words(list, gpu, logical));
+                    tracing::info!(%shader, ?expected, table_slot, title, logical, physical = ?words.map(|w| w[0]),
+                        metadata = ?words.map(|w| w[1]), mapped = words.is_some_and(|w| w[0] < victory_shader::emit::remap_v2::NULL_BASE && w[0] != 0),
+                        "I13 exact retained table map entry");
                 }
             }
             static SAID: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
@@ -3260,6 +3309,15 @@ impl State {
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
         })?;
+        if victory_shader::emit::views_versioned() {
+            let start = self.ambient_tables.iter().find(|m| m.0 == slot)?.1;
+            let index = start.checked_add(offset.checked_mul(4)?)? / 32;
+            let resource = heap.dynamic_resource(index)?;
+            let desc = unsafe { resource.GetDesc() };
+            // The recorded dynamic descriptor owns this resource, rather
+            // than a new copy obtained from a mutable title registry.
+            return Some((desc, heap.gpu_handle(index)));
+        }
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return None;
         };
@@ -3297,7 +3355,14 @@ impl State {
             None if victory_shader::emit::views_versioned() => return None,
             None => self.user_value(compute, slot, RootType::Table, 0),
         };
-        Some(heap.gpu_handle((start + offset * 4) / 32))
+        let index = start.checked_add(offset.checked_mul(4)?)? / 32;
+        if victory_shader::emit::views_versioned() {
+            let resource = heap.dynamic_resource(index)?;
+            let desc = unsafe { resource.GetDesc() };
+            let wanted = if kind == ResourceType::Uav { D3D12_RESOURCE_DIMENSION_BUFFER } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D };
+            if desc.Dimension != wanted { return None; }
+        }
+        Some(heap.gpu_handle(index))
     }
 
     /// The light probe after a draw or dispatch (`crate::lightprobe`).
@@ -5106,6 +5171,7 @@ impl State {
         let i92_serial = i92_serial_indirect_draw(kind, &p.name);
         if i92_serial {
             self.batch = None;
+            self.window = None;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
@@ -5122,6 +5188,14 @@ impl State {
             },
             None => None,
         };
+        if victory_shader::emit::views_versioned()
+            && (!crate::indirect::i13_buffer_span(&args.buffer, args.offset(arguments), len)
+                || counter.as_ref().is_some_and(|(s, at)| !crate::indirect::i13_buffer_span(&s.buffer, s.offset(*at), 4)))
+        {
+            once!(kind, stride, max, "I13 indirect source/count outside actual host resource");
+            why("indirect source/count outside host buffer");
+            return false;
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -5150,6 +5224,7 @@ impl State {
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
         let windowed = windows()
+            && !i92_serial
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -5224,6 +5299,16 @@ impl State {
                 (bounded, 0)
             }
         };
+        // A batched single record is packed at its minimum stride.
+        if victory_shader::emit::views_versioned() {
+            let bytes = u64::from(stride) * u64::from(max.saturating_sub(1))
+                + u64::from(match kind { DRAW => 16u32, INDEXED => 20, _ => 12 });
+            if !crate::indirect::i13_buffer_span(&bounded, at, bytes) {
+                once!(kind, stride, max, "I13 clamped arguments outside actual scratch resource");
+                why("clamped arguments outside scratch");
+                return false;
+            }
+        }
         if kind == MESH
             && let Some(m) = p.mesh_compute.as_deref()
         {
