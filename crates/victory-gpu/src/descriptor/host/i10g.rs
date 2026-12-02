@@ -248,7 +248,7 @@ impl Remap {
         physical
     }
 
-    pub(super) fn publish(&self, index: u32, resource: &Kept, bound: &Option<BoundBuffer>, metadata: [u32;3]) {
+    pub(super) fn publish(&self, index: u32, resource: &Kept, bound: &Option<BoundBuffer>, metadata: [u32;3], address_only: bool) {
         if index >= self.count + self.dynamic { return; }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let version = if index < self.count {
@@ -260,8 +260,15 @@ impl Remap {
         let physical = if let Some(v) = &version { v.lease.slot }
             else if index >= self.count && resource.is_some() { self.dynamic_at + index - self.count }
             else { abi::MISSING };
-        let words = if physical == abi::MISSING { [physical, 0, 0, 0] }
-            else { [physical, metadata[0], metadata[1], metadata[2]] };
+        let words = if physical != abi::MISSING {
+            [physical, metadata[0], metadata[1], metadata[2]]
+        } else if address_only {
+            // Software traversal uses the title address separately from
+            // the host descriptor. Do not expose a fabricated stride.
+            [physical, 0, metadata[1], metadata[2]]
+        } else {
+            [physical, 0, 0, 0]
+        };
         if state.root.words(index) != words || version.is_some() {
             Arc::make_mut(&mut state.root).set(index, words, version);
             state.writes += 1;
@@ -279,7 +286,7 @@ impl Remap {
     pub(super) fn clear_dynamic(&self, first: u32, n: u32) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for index in first.max(self.count)..first.saturating_add(n).min(self.count + self.dynamic) {
-            if state.root.words(index)[0] != abi::MISSING {
+            if state.root.words(index) != [abi::MISSING, 0, 0, 0] {
                 Arc::make_mut(&mut state.root).set(index, [abi::MISSING,0,0,0], None);
             }
         }
@@ -323,11 +330,11 @@ mod tests {
         let (resource, _) = host.upload_buffer(256).expect("resource");
         let index = 1_200_000;
         let a = remap.stage(index).expect("first physical slot");
-        remap.publish(index, &Some(resource.clone()), &None, [4, 10, 0]);
+        remap.publish(index, &Some(resource.clone()), &None, [4, 10, 0], false);
         let old = remap.state.lock().unwrap().root.clone();
         let b = remap.stage(index).expect("second physical slot");
         assert_ne!(a, b);
-        remap.publish(index, &Some(resource.clone()), &None, [8, 20, 1]);
+        remap.publish(index, &Some(resource.clone()), &None, [8, 20, 1], false);
         let new = remap.state.lock().unwrap().root.clone();
         assert_eq!(old.words(index), [a,4,10,0]);
         assert_eq!(new.words(index), [b,8,20,1]);
@@ -338,7 +345,7 @@ mod tests {
         assert_eq!(remap.stage(8), None);
         drop(old);
         assert_eq!(remap.stage(8), Some(a), "old physical slot returns only after last snapshot");
-        remap.publish(index, &None, &None, [0;3]);
+        remap.publish(index, &None, &None, [0;3], false);
         assert_eq!(remap.existing(index), None);
         assert_eq!(new.words(index), [b,8,20,1]);
         assert_eq!(remap.stage(9), None, "cleared slot still owned by snapshot");
@@ -408,8 +415,120 @@ mod tests {
         heap.constant_at(index, &resource, gpu, 256);
         assert_eq!(remap.state.lock().unwrap().root.words(index), [physical, 0, 0, 0]);
         assert_eq!(old.words(index), [physical, 0, 0x1234_5600, 0x42]);
+        // Address-only records must be visible to software traversal,
+        // without pointing descriptor reads at a nonexistent RTAS.
+        heap.i11_dynamic_metadata(index, Some(&view));
+        heap.keep_bound(index, None, None, true);
+        assert_eq!(remap.state.lock().unwrap().root.words(index), [abi::MISSING, 0, 0x1234_5600, 0x42]);
         heap.release(index, 1);
         assert_eq!(remap.state.lock().unwrap().root.words(index), [abi::MISSING, 0, 0, 0]);
+    }
+
+    /// Unlike the synthetic translator fixture, this reads the real host
+    /// heap, root snapshots retained by HostList, and old/new physical
+    /// descriptors after CPU replacement. The HLSL independently encodes
+    /// the documented paged ABI; this is not a full State::bind test.
+    #[test]
+    #[ignore = "run alone on Windows WARP with V2 enabled"]
+    fn i11_host_list_paged_map_gpu_readback_on_warp() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        let host = crate::host::host().expect("WARP");
+        let device = &host.device;
+        let heap = super::super::HostHeap::new(false, 1_245_184).expect("versioned heap");
+        let remap = heap.i84_remap.as_ref().and_then(|r| r.v2.as_ref()).expect("V2");
+        let _ = host.log_messages();
+        let index = 1_200_000;
+        let write = |value: u32| {
+            let (resource, data) = host.upload_buffer(256).expect("source");
+            unsafe {
+                data.cast::<u32>().write(value);
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV { NumElements: 64, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+                    },
+                };
+                device.CreateShaderResourceView(&resource, Some(&desc), heap.at(index));
+            }
+            heap.put(index);
+            heap.keep(index, Some(resource));
+            remap.existing(index).expect("published physical descriptor")
+        };
+        // Bounded 64-entry SRV array contains the map and both test
+        // physical slots; the title index is intentionally far above 1M.
+        const READ_MAP: &str = r#"
+#define RS "SRV(t0), DescriptorTable(SRV(t0, space=1, numDescriptors=64, flags=DESCRIPTORS_VOLATILE | DATA_VOLATILE)), UAV(u0), RootConstants(num32BitConstants=1,b0)"
+ByteAddressBuffer directory : register(t0);
+ByteAddressBuffer views[64] : register(t0, space1);
+RWByteAddressBuffer result : register(u0);
+cbuffer Input : register(b0) { uint logical; };
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {
+    uint mid = directory.Load((logical >> 14) * 4);
+    uint leaf = views[0].Load(mid + ((logical >> 8) & 63) * 4);
+    uint4 entry = views[0].Load4(leaf + (logical & 255) * 16);
+    uint value = views[entry.x].Load(0);
+    result.Store4(0, uint4(value, entry.x, entry.y, entry.z));
+}
+"#;
+        let shader = crate::host::compile(READ_MAP, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("compile independent paged-map consumer");
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &shader) }.expect("root");
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: shader.as_ptr().cast(), BytecodeLength: shader.len() },
+                ..Default::default()
+            })
+        }.expect("pipeline");
+        let output = host.uav_buffer(256).expect("output");
+        let back = host.read_back_buffer(32).expect("readback");
+        let record = |at: u64| {
+            let list = host.new_list().expect("host list");
+            let gpu = heap.binding_strides_gpu(&list).expect("snapshot binding");
+            list.keep(&heap.heap);
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootShaderResourceView(0, gpu);
+                list.list.SetComputeRootDescriptorTable(1, heap.heap.GetGPUDescriptorHandleForHeapStart());
+                list.list.SetComputeRootUnorderedAccessView(2, output.GetGPUVirtualAddress());
+                list.list.SetComputeRoot32BitConstant(3, index, 0);
+                list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.list.Dispatch(1, 1, 1);
+                list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back, at, &output, 0, 16);
+                list.list.ResourceBarrier(&[crate::host::transition(&output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            list.close();
+            list
+        };
+        let a = write(0x1257_9bdf);
+        let first = record(0);
+        let b = write(0x2468_ace0);
+        assert_ne!(a, b);
+        assert!((1..64).contains(&a) && (1..64).contains(&b));
+        let second = record(16);
+        // No explicit Arc of the old root is kept by the test. The actual
+        // HostList snapshots are responsible for both resources remaining.
+        heap.make_null(index);
+        assert_eq!(remap.existing(index), None);
+        host.execute(&[&first, &second]);
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).expect("map");
+            let words = std::slice::from_raw_parts(mapped.cast::<u32>(), 8);
+            assert_eq!(words, [0x1257_9bdf, a, 0, 0, 0x2468_ace0, b, 0, 0]);
+            back.Unmap(0, None);
+        }
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
+        assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error");
+        first.reset();
+        second.reset();
     }
 
 }

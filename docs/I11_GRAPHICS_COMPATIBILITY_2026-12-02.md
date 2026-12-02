@@ -18,3 +18,7 @@ CI must pass before hardware testing. Reference is the safe default; Full is exp
 No game assets or private captures are included.
 
 Outstanding: full State::bind multi-stage GPU readback, typed texture/UAV catalog validation for all dimensions, lifetime of every dynamic path across actual submissions, ambient/probe correctness, Wave64 rejected PSO, graphics ABI and resource states, mesh attributes and texture formats. No claim these are fixed. Avoid a new full game run until Windows checks and targeted review; no performance merge.
+
+## Additional compatibility and readback
+
+Preserve only explicitly identified RTAS address-only views in the paged metadata even when the D3D12 resource is absent. This maintains the legacy software-BVH address semantics; it is not native ray tracing support. Clear logical metadata on explicit removal and dynamic release, and avoid stale metadata in root raw SRV/UAV slots. Add independent HLSL consumer of the real HostHeap and HostList snapshots: record two lists with different versions of a far title slot, clear the slot before submit, then verify both GPU data and mapped physical indices via readback. This is stronger than allocator-only tests, but still not the complete translated multi-stage State::bind fixture.

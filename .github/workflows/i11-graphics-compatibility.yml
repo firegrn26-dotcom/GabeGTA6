@@ -127,6 +127,17 @@ jobs:
           cargo test --locked -p victory-gpu --lib --features diagnostics
           i11_dynamic_descriptor_metadata_and_clear_on_warp
           -- --ignored --nocapture --test-threads=1
+      - name: I11 real HostList paged map GPU readback after rewrite and clear
+        env:
+          VICTORY_D3D12_WARP: '1'
+          VICTORY_D3D12_DEBUG: '1'
+          VICTORY_I84_VIEW_REMAP: '1'
+          VICTORY_I84_VIEW_REMAP_FORCE: '1'
+          GABEGTA6_I10G_MODE: 'v2'
+        run: >-
+          cargo test --locked -p victory-gpu --lib --features diagnostics
+          i11_host_list_paged_map_gpu_readback_on_warp
+          -- --ignored --nocapture --test-threads=1
       - name: Clippy shaders
         run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
       - name: Clippy GPU and diagnostics

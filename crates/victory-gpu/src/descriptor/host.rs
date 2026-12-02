@@ -3389,6 +3389,15 @@ impl HostHeap {
         }
     }
 
+    /// The title can use an acceleration-structure descriptor as a
+    /// logical address for translated BVH traversal, without any native
+    /// D3D12 RTAS resource. Preserve only this explicitly recognized
+    /// address-only view when its physical descriptor is missing.
+    fn i11_address_only(view: &View) -> bool {
+        matches!(view, View::Shader(_, Some(desc))
+            if desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
+    }
+
     /// I11: dynamic table entries must carry the same address/stride
     /// metadata as their title counterparts in the paged map. This runs
     /// before keep/publish and only for a slot owned by the recording.
@@ -3417,7 +3426,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.i11_dynamic_metadata(index, Some(view));
-        self.keep(index, kept.flatten());
+        self.keep_bound(index, kept.flatten(), None, Self::i11_address_only(view));
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -3466,7 +3475,7 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.i11_dynamic_metadata(index, Some(&made.view));
-            self.keep(index, made.kept.clone());
+            self.keep_bound(index, made.kept.clone(), None, Self::i11_address_only(&made.view));
             Some(made.listed)
         })
     }
@@ -3566,13 +3575,13 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        self.keep_bound(index, resource, None);
+        self.keep_bound(index, resource, None, false);
     }
 
     /// The descriptor owner and its buffer-copy identity change together.
     /// Keep the old copy through the existing submission retirement path;
     /// never rewrite a shader-visible descriptor merely to refresh its data.
-    fn keep_bound(&self, index: u32, resource: Kept, bound: Option<BoundBuffer>) {
+    fn keep_bound(&self, index: u32, resource: Kept, bound: Option<BoundBuffer>, address_only: bool) {
         if let Some(v2) = self.i84_remap.as_ref().and_then(|r| r.v2.as_ref()) {
             let mut metadata = [0; 3];
             if index < self.count + self.dynamic && let Some((_, _, data)) = &self.strides {
@@ -3584,7 +3593,7 @@ impl HostHeap {
                     metadata[2] = address.add(1).read_volatile();
                 }
             }
-            v2.publish(index, &resource, &bound, metadata);
+            v2.publish(index, &resource, &bound, metadata, address_only);
         }
         let Some(slot) = self.kept.get(index as usize) else {
             return;
@@ -3663,6 +3672,7 @@ impl HostHeap {
         self.put(index);
         // (Bound by its handle, not read by index.)
         self.clear_twin(index);
+        self.i11_dynamic_metadata(index, None);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -3672,6 +3682,7 @@ impl HostHeap {
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
+        self.i11_dynamic_metadata(index, None);
         self.keep(index, None);
     }
 
@@ -3706,6 +3717,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
+        self.i11_dynamic_metadata(index, None);
         self.keep(index, Some(buffer.clone()));
     }
 
@@ -3735,6 +3747,7 @@ impl HostHeap {
         };
         self.put(index);
         self.clear_twin(index);
+        self.i11_dynamic_metadata(index, None);
         self.keep(index, None);
     }
 
@@ -4078,9 +4091,16 @@ impl HostHeap {
                 self.make_null(index);
                 self.retire_cleared_title_view(index);
                 let _ = self.note_buffer(index, None, false);
-            } else if for_draw {
-                // Left for later and stale since: out of the sets and the stride table.
-                let _ = self.note_buffer(index, None, false);
+            } else {
+                // A paged address-only view may exist even without a made
+                // physical descriptor. Clear the logical record as well.
+                if self.i84_remap.as_ref().is_some_and(|r| r.v2.is_some()) {
+                    self.make_null(index);
+                }
+                if for_draw {
+                    // Left for later and stale since: out of the sets and the stride table.
+                    let _ = self.note_buffer(index, None, false);
+                }
             }
             return None;
         };
@@ -4193,7 +4213,7 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep_bound(index, kept.flatten(), bound);
+            self.keep_bound(index, kept.flatten(), bound, Self::i11_address_only(&view));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
