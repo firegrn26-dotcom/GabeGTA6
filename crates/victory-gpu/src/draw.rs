@@ -3163,6 +3163,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
+                crate::pipeline::i14_note_event(self.pipeline as This, 4);
                 self.list_dropped_roots([x, y, z]);
             }
             return;
@@ -3269,7 +3270,9 @@ impl State {
             list.note_op(|| format!("I62 after target compute dispatch [compute {}]", target_hash.unwrap_or("")));
         }
         self.buffers_written();
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -3715,7 +3718,9 @@ impl State {
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
                 Err(_) => false,
@@ -3828,7 +3833,9 @@ impl State {
         }
         self.drew(list, Some(p));
         self.drew(list, Some(&m.compute));
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -4000,7 +4007,9 @@ impl State {
         }
         self.drew(list, Some(p));
         self.drew(list, Some(&m.compute));
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -4210,7 +4219,9 @@ impl State {
         }
         self.drew(list, Some(p));
         self.drew(list, Some(&m.compute));
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -4327,7 +4338,9 @@ impl State {
         }
         self.drew(list, Some(p));
         self.drew(list, Some(&m.compute));
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -4868,6 +4881,8 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -4973,6 +4988,8 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5074,6 +5091,8 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 4);
             return false;
         }
         const DRAW: u32 = 0;
@@ -5389,8 +5408,12 @@ impl State {
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
         if kind == DISPATCH {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::i14_note_event(self.pipeline as This, 5);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true

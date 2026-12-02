@@ -495,6 +495,12 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Census of recorded command groups and builder exclusions.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn i14_note_event(this: This, event: usize) {
+    if !this.is_null() { pipeline(this).host.i14_event(event); }
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

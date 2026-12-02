@@ -77,7 +77,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    let all = select_pipelines(&keys, &done, &bad, &early, again, used, limit);
+    let targets = std::env::var("GABEGTA6_I14_TARGET_WARM").as_deref() == Ok("1");
+    let mut all = select_pipelines(&keys, &done, &bad, &early, again, used && !targets, if targets { None } else { limit });
+    if targets {
+        let selected = known::i14_target_indices(&dir);
+        all.retain(|n| selected.contains(n));
+        all.truncate(limit.unwrap_or(usize::MAX));
+        println!("I14 target compute book: {} known; {} selected (PSO creation only, no game execution)", selected.len(), all.len());
+    }
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(

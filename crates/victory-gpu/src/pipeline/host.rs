@@ -528,7 +528,21 @@ fn i77_inspect_compute(
         Ok(()) => tracing::warn!(shader = %shader.hash, "I7.7 DXIL validator accepted rejected compute shader"),
         Err(e) => tracing::warn!(shader = %shader.hash, error = %e, "I7.7 DXIL validator refused or unavailable"),
     }
-    if result.is_err() || !crate::switch::on("VICTORY_I77_VALIDATED_PSO_RETRY") {
+    if crate::draw::i14_recovery() {
+        tracing::info!(shader = %shader.hash, threads = ?translated.threads,
+            signed_changed = (signed.as_slice() != dxil.as_slice()),
+            "I14 target compute PSO metadata");
+        if let Some(programs) = shader.programs() {
+            for p in programs.iter().take(8) {
+                tracing::info!(shader = %shader.hash, stage = ?p.stage, wave64 = p.wave64,
+                    vgprs = p.vgprs, code_bytes = p.code.len(), root_parameters = p.layout.len(),
+                    "I14 target native compute metadata");
+            }
+        }
+    }
+    let retry = crate::switch::on("VICTORY_I77_VALIDATED_PSO_RETRY")
+        || std::env::var("GABEGTA6_I14_PSO_RETRY").as_deref() == Ok("1");
+    if result.is_err() || !retry {
         return None;
     }
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

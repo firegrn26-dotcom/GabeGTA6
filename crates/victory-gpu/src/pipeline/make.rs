@@ -45,6 +45,73 @@ pub(crate) struct Pending {
     screen: bool,
     /// Why this pipeline is never made ([`left_out`]).
     left_out: Option<&'static str>,
+    i14_role: OnceLock<&'static str>,
+    #[cfg(feature = "diagnostics")]
+    i14_census: OnceLock<Census>,
+}
+
+fn i14_role(stage: &str, bytes: &[u8]) -> &'static str {
+    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+    for (role, names) in [
+        ("gi", &[b"ScreenProbes".as_slice(), b"IndirectLighting", b"CacheScreenSpaceRadiance"][..]),
+        ("exposure", &[b"CalculateExposure".as_slice(), b"LuxCompression", b"Luminance"][..]),
+        ("atmosphere", &[b"Inscattering".as_slice(), b"Volumetric", b"Fog", b"Atmosphere"][..]),
+        ("reflections", &[b"Reflection".as_slice(), b"ScreenSpaceReflection"][..]),
+        ("shadows", &[b"Shadow".as_slice()][..]),
+        ("direct_light", &[b"LightCulling".as_slice(), b"LightGrid", b"TiledLighting", b"LocalLight"][..]),
+        ("gbuffer", &[b"GBuffer".as_slice(), b"G_Buffer"][..]),
+        ("postprocess", &[b"Tonemap".as_slice(), b"ToneMapping", b"Bloom", b"ColorGrading"][..]),
+        ("rt_bvh", &[b"Raytracing".as_slice(), b"BVH"][..]),
+    ] {
+        if names.iter().any(|name| has(name)) { return role; }
+    }
+    if stage == "mesh" { "mesh" } else { "unknown" }
+}
+
+#[cfg(feature = "diagnostics")]
+struct Census { id: u64, events: [AtomicU64; 6] }
+#[cfg(feature = "diagnostics")]
+impl Census {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), events: Default::default() }
+    }
+}
+
+impl Pending {
+    fn i14_role(&self) -> &'static str {
+        self.i14_role.get_or_init(|| {
+            self.shaders.iter().map(|s| i14_role(s.stage, &s.container))
+                .find(|&r| r != "unknown" && r != "mesh")
+                .unwrap_or_else(|| if self.shaders.iter().any(|s| s.stage == "mesh") { "mesh" } else { "unknown" })
+        })
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn i14_event(&self, event: usize) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("GABEGTA6_I14_CENSUS").as_deref() == Ok("1")) { return; }
+        let census = self.i14_census.get_or_init(Census::new);
+        let total = census.events[event].fetch_add(1, Ordering::Relaxed) + 1;
+        if total.is_power_of_two() {
+            let event = ["ready_request", "pending_request", "failed_request", "excluded_request", "builder_off", "recorded"][event];
+            tracing::info!(instance = census.id, key = %self.key, role = self.i14_role(),
+                event, total, frame = crate::frame::current(), shaders = ?self.shaders,
+                "I14 pipeline census event");
+        }
+    }
+
+    fn i14_critical(&self) -> bool {
+        crate::draw::i14_recovery() && matches!(self.i14_role(), "gi" | "exposure" | "direct_light" | "gbuffer" | "postprocess" | "atmosphere" | "shadows" | "reflections")
+    }
+}
+
+#[test]
+fn i14_census_roles_are_conservative() {
+    assert_eq!(i14_role("compute", b"CS_ScreenProbes_TemporalResolve"), "gi");
+    assert_eq!(i14_role("pixel", b"PS_CalculateExposure"), "exposure");
+    assert_eq!(i14_role("mesh", b"unclassified"), "mesh");
+    assert_eq!(i14_role("compute", b"unclassified"), "unknown");
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -100,6 +167,9 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            i14_role: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            i14_census: OnceLock::new(),
         }
     }
 
@@ -397,6 +467,7 @@ fn wait_budget() -> Duration {
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(500);
+        let millis = if crate::draw::i14_recovery() { millis.max(100) } else { millis };
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
@@ -453,6 +524,8 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
+        #[cfg(feature = "diagnostics")]
+        p.i14_event(3);
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -464,6 +537,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
+    #[cfg(feature = "diagnostics")]
+    p.i14_event(match p.made.get() {
+        Some(Some(_)) => 0,
+        None => 1,
+        Some(None) => 2,
+    });
     p.made.get()?.as_ref()
 }
 
@@ -505,8 +584,11 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
+    let critical = !screen && p.i14_critical();
     let budget = if screen {
         screen_budget()
+    } else if critical {
+        Duration::from_millis(500)
     } else if p.runs_once() {
         once_budget().max(wait_budget())
     } else {
@@ -517,8 +599,8 @@ fn wait(p: &Pending, frame: u64) {
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[if critical { 2 } else { usize::from(screen) }];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());

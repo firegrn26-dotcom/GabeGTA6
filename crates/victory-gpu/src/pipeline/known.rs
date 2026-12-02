@@ -42,9 +42,18 @@ const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
 /// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
+fn i14_target_book() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GABEGTA6_I14_PSO_BOOK").as_deref() == Ok("1"))
+}
+
+fn i14_target_hash(hash: &str) -> bool {
+    matches!(hash, "2da4beb386509b77" | "369cbe906ea72764" | "02384a60fda6f2d0")
+}
+
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| i14_target_book() || std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
 }
 
 struct Book {
@@ -94,6 +103,7 @@ fn book() -> Option<&'static Recorder> {
 
 /// The title created a pipeline.
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
+    if i14_target_book() && !(shaders.len() == 1 && shaders[0].stage == "compute" && i14_target_hash(&shaders[0].hash)) { return; }
     let Some(recorder) = book() else { return };
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
@@ -246,6 +256,18 @@ pub fn keys(dir: &Path) -> Vec<String> {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
     all
+}
+
+/// The original book indices of the three known compute pipelines only.
+pub fn i14_target_indices(dir: &Path) -> HashSet<usize> {
+    let mut found = HashSet::new();
+    walk_pipelines(dir, |n, e| {
+        if e.get(16) != Some(&1) || e.get(17) != Some(&5) { return; }
+        let Some(hash) = e.get(18..26) else { return; };
+        let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        if i14_target_hash(&hash) { found.insert(n); }
+    });
+    found
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
