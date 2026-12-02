@@ -553,6 +553,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn i14_target_hash_selection_is_exact() {
+        assert!(i14_target_hash("2da4beb386509b77"));
+        assert!(i14_target_hash("369cbe906ea72764"));
+        assert!(i14_target_hash("02384a60fda6f2d0"));
+        assert!(!i14_target_hash("2da4beb386509b76"));
+        assert!(!i14_target_hash(""));
+    }
+
+    #[test]
     fn failed_open_retries_before_later_records() {
         for blocked in [SHADERS, PIPELINES] {
             let tmp = tempfile::tempdir().unwrap();

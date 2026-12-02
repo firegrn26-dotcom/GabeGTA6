@@ -81,7 +81,7 @@ impl Census {
 impl Pending {
     fn i14_role(&self) -> &'static str {
         self.i14_role.get_or_init(|| {
-            self.shaders.iter().map(|s| i14_role(s.stage, &s.container))
+            self.shaders.iter().map(|s| *s.i14_role.get_or_init(|| i14_role(s.stage, &s.container)))
                 .find(|&r| r != "unknown" && r != "mesh")
                 .unwrap_or_else(|| if self.shaders.iter().any(|s| s.stage == "mesh") { "mesh" } else { "unknown" })
         })

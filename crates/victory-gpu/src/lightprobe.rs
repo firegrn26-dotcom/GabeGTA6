@@ -71,7 +71,7 @@ pub(crate) const LUX_OUT: (u8, u32) = (1, 24);
 fn file() -> Option<&'static Mutex<std::io::BufWriter<std::fs::File>>> {
     static FILE: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
     FILE.get_or_init(|| {
-        let path = std::env::var_os("VICTORY_LIGHT_PROBE").filter(|v| !v.is_empty() && v != "0")?;
+        let path = std::env::var_os("GABEGTA6_I14_LIGHT_CSV").or_else(|| std::env::var_os("VICTORY_LIGHT_PROBE")).filter(|v| !v.is_empty() && v != "0")?;
         let mut f = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
         let _ = writeln!(
             f,
