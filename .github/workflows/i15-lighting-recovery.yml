@@ -1,0 +1,60 @@
+name: I15 Windows lighting recovery
+on:
+  push:
+    branches:
+      - diag-i15-lighting-recovery
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Shader translation tests including I15
+        run: cargo test --locked -p victory-shader --lib
+      - name: I15 wave policy regression
+        run: cargo test --locked -p victory-shader --lib i15_threaded_wave_tests -- --nocapture
+      - name: GPU tests including I7.8 upload state regression
+        run: cargo test --locked -p victory-gpu --lib -- --test-threads=1
+      - name: I14 direct recovery regression
+        run: cargo test --locked -p victory-gpu --lib --features diagnostics i14_ -- --nocapture --test-threads=1
+      - name: I14 direct exact dynamic owners on WARP
+        run: cargo test --locked -p victory-gpu --lib --features diagnostics i14_direct_dynamic_owners_on_warp -- --ignored --nocapture --test-threads=1
+      - name: Shader Clippy
+        run: cargo clippy --locked -p victory-shader --all-targets -- -D warnings
+      - name: GPU Clippy
+        run: cargo clippy --locked -p victory-gpu --all-targets --all-features -- -D warnings
+      - name: PowerShell 5.1 self-tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\i47-one-command-1080ti.ps1 -SelfTest
+          .\scripts\first-boot-1080ti.ps1 -SelfTest
+          .\scripts\i14-one-command-recovery.ps1 -SelfTest
+          .\scripts\i15-one-command-lighting.ps1 -SelfTest
+      - name: Build Pascal diagnostic executable
+        run: cargo build --locked --profile diag -p victory --features diagnostics
+      - name: Stage DirectX Agility SDK
+        run: scripts\get-agility-sdk.ps1 -Build diag
+      - name: Package host and scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'GabeGTA6-I15-windows'
+          New-Item -ItemType Directory -Force "$out\target\diag" | Out-Null
+          Copy-Item target\diag\victory.exe "$out\target\diag\"
+          Copy-Item -Recurse target\diag\D3D12 "$out\target\diag\"
+          Copy-Item -Recurse scripts, docs "$out\"
+          Copy-Item README.md, LICENSE, victory.example.toml "$out\"
+          $sha = (Get-FileHash target\diag\victory.exe -Algorithm SHA256).Hash
+          $sha | Set-Content -Encoding Ascii "$out\i15-host-sha256.txt"
+          git rev-parse HEAD | Set-Content -Encoding Ascii "$out\i15-commit.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GabeGTA6-I15-Windows
+          path: GabeGTA6-I15-windows/
+          if-no-files-found: error
