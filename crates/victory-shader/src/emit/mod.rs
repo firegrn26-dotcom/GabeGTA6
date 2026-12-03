@@ -724,6 +724,39 @@ pub fn emit(
         }
         other => other,
     };
+    // I15: the old constant-edge pass ran only after an Unsupported error.
+    // A formally emitted WaveSize(64) shader is also unusable on Pascal.
+    // Try threading proven uniform constant edges once, without the
+    // approximate local-wave or group-barrier widening fallback. Accept
+    // only an emitted program whose requested wave fits the actual host.
+    // Failure keeps the exact I14 result (and its existing PSO refusal).
+    if i15_threaded_wave_enabled(
+        std::env::var("VICTORY_I15_THREADED_WAVE").ok().as_deref(),
+        native.stage == HwStage::Cs && native.wave64,
+        lower::host_max_wave(),
+        matches!(&original, Ok((_, Some(64)))),
+    ) {
+        let edges = threading::constant_edges(p, st);
+        if !edges.is_empty() {
+            let candidate = (|| -> Result<(HostShader, Option<u32>), ShaderError> {
+                let p = ir::thread_edges(p, &edges)?;
+                let st = structure::structure(&p)?;
+                let io = io::raise(&p, native)?;
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+                lower::take_needs();
+                emit_program(c, native, &p, &st, &io, &res)
+            })();
+            match candidate {
+                Ok((shader, wave)) if i15_wave_fits(wave, lower::host_max_wave()) => {
+                    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                        eprintln!("I15 uniform edge retry accepted: wave {wave:?}, edges {}", edges.len());
+                    }
+                    return Ok(shader);
+                }
+                _ => {}
+            }
+        }
+    }
     let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
@@ -739,6 +772,39 @@ pub fn emit(
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+}
+
+/// Opt in only for compute shaders that still declare an impossible wave
+/// after all the original I14 lowering attempts.
+fn i15_threaded_wave_enabled(request: Option<&str>, console_wave64_compute: bool, max_wave: u32, stuck: bool) -> bool {
+    request == Some("1") && console_wave64_compute && max_wave == 32 && stuck
+}
+
+fn i15_wave_fits(wave: Option<u32>, max_wave: u32) -> bool {
+    wave.is_none_or(|n| n == max_wave)
+}
+
+#[cfg(test)]
+mod i15_threaded_wave_tests {
+    use super::{i15_threaded_wave_enabled, i15_wave_fits};
+
+    #[test]
+    fn only_unusable_wave64_compute_on_pascal_is_retried() {
+        assert!(i15_threaded_wave_enabled(Some("1"), true, 32, true));
+        assert!(!i15_threaded_wave_enabled(None, true, 32, true));
+        assert!(!i15_threaded_wave_enabled(Some("0"), true, 32, true));
+        assert!(!i15_threaded_wave_enabled(Some("1"), false, 32, true));
+        assert!(!i15_threaded_wave_enabled(Some("1"), true, 64, true));
+        assert!(!i15_threaded_wave_enabled(Some("1"), true, 32, false));
+    }
+
+    #[test]
+    fn only_host_compatible_candidate_is_accepted() {
+        assert!(i15_wave_fits(None, 32));
+        assert!(i15_wave_fits(Some(32), 32));
+        assert!(!i15_wave_fits(Some(64), 32));
+        assert!(!i15_wave_fits(Some(16), 32));
+    }
 }
 
 /// Isolated experiment: never enable the wave-wide retry merely by omission
