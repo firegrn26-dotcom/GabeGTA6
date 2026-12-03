@@ -196,6 +196,12 @@ function New-Cp02eLaunchOptions {
     }
     if ($PsoValidatedRetry) { $options.More.VICTORY_I77_VALIDATED_PSO_RETRY = '1' }
     if ($SendStateRestore) { $options.More.VICTORY_I78_SEND_STATE_RESTORE = '1' }
+    # I15 uses the established -More path because play-1060 clears inherited
+    # VICTORY_* variables. Do not change any original I14 launch defaults.
+    if ($env:GABEGTA6_I15_THREADED_WAVE -eq '1') {
+        $options.More.VICTORY_I15_THREADED_WAVE = '1'
+    }
+
     if ($I84ViewRemap) { $options.More.VICTORY_I84_VIEW_REMAP = '1' }
     if ($WorkCensus) {
         $options.More.VICTORY_MESH_WORK_CENSUS = '1'
