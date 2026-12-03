@@ -746,14 +746,11 @@ pub fn emit(
                 lower::take_needs();
                 emit_program(c, native, &p, &st, &io, &res)
             })();
-            match candidate {
-                Ok((shader, wave)) if i15_wave_fits(wave, lower::host_max_wave()) => {
-                    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
-                        eprintln!("I15 uniform edge retry accepted: wave {wave:?}, edges {}", edges.len());
-                    }
-                    return Ok(shader);
-                }
-                _ => {}
+            if let Ok((shader, wave)) = candidate
+                && i15_wave_fits(wave, lower::host_max_wave())
+            {
+                eprintln!("I15 uniform edge retry accepted: wave {wave:?}, edges {}", edges.len());
+                return Ok(shader);
             }
         }
     }
